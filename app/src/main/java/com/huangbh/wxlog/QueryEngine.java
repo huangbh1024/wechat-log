@@ -1,0 +1,737 @@
+package com.huangbh.wxlog;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * 只读查询引擎，运行在微信进程内。
+ *
+ * 安全边界：
+ * - 只执行内部拼接的 SELECT / PRAGMA，不接受请求里的任意 SQL；
+ * - 所有用户输入都走参数绑定；
+ * - 表名/列名只来源于 sqlite_master / PRAGMA 探测结果，并做标识符转义；
+ * - 单次查询强制 LIMIT（默认 200，最大 1000），避免长时间占用数据库连接。
+ */
+final class QueryEngine {
+    private QueryEngine() {}
+
+    static JSONObject execute(JSONObject req) {
+        try {
+            return doExecute(req == null ? new JSONObject() : req);
+        } catch (Throwable t) {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("ok", false);
+                o.put("error", "查询失败: " + t.getClass().getSimpleName() + ": " + t.getMessage());
+            } catch (Throwable ignored) {
+            }
+            return o;
+        }
+    }
+
+    static String failJson(String msg) {
+        JSONObject o = new JSONObject();
+        try {
+            o.put("ok", false);
+            o.put("error", msg);
+        } catch (Throwable ignored) {
+        }
+        return o.toString();
+    }
+
+    private static JSONObject doExecute(JSONObject req) throws Exception {
+        String target = req.optString("target", "").trim();
+        String directTalker = req.optString("talker", "").trim();
+        if (target.isEmpty() && directTalker.isEmpty()) {
+            return errorJson("target 不能为空（联系人备注/昵称/微信号/群名称，或直接传 talker）");
+        }
+
+        int limit = req.optInt("limit", Config.DEFAULT_LIMIT);
+        if (limit <= 0) {
+            limit = Config.DEFAULT_LIMIT;
+        }
+        if (limit > Config.MAX_LIMIT) {
+            limit = Config.MAX_LIMIT;
+        }
+        int offset = Math.max(0, req.optInt("offset", 0));
+        boolean includeRaw = req.optBoolean("includeRaw", false);
+
+        Long startMs = optEpochMs(req, "start");
+        Long endMs = optEpochMs(req, "end");
+        if (startMs != null && endMs != null && startMs > endMs) {
+            return errorJson("start 不能晚于 end");
+        }
+        boolean latest = (startMs == null && endMs == null);
+
+        DbCtx ctx = findMessageDb();
+        if (ctx == null) {
+            return errorJson("未找到已打开的微信消息数据库。请确认：1) 微信已启动并登录；"
+                    + "2) LSPosed 中已启用本模块并勾选 com.tencent.mm；3) 启用后已重启微信。");
+        }
+
+        List<String> tables = listTables(ctx.db);
+        JSONObject talker;
+        if (!directTalker.isEmpty()) {
+            talker = contactJson(directTalker, directTalker);
+        } else {
+            talker = resolveContact(ctx.db, target, tables);
+        }
+        if (talker.has("error")) {
+            JSONObject resp = new JSONObject();
+            resp.put("ok", false);
+            resp.put("error", talker.optString("error"));
+            if (talker.has("candidates")) {
+                resp.put("candidates", talker.optJSONArray("candidates"));
+            }
+            return resp;
+        }
+
+        String talkerId = talker.optString("username", "");
+        boolean isGroup = talkerId.endsWith("@chatroom");
+
+        // 参数绑定 + 强 LIMIT
+        List<String> args = new ArrayList<>();
+        StringBuilder where = new StringBuilder();
+        where.append(q(ctx.c("talker"))).append(" = ?");
+        args.add(talkerId);
+        if (!latest) {
+            if (startMs != null) {
+                where.append(" AND ").append(q(ctx.c("createTime"))).append(" >= ?");
+                args.add(String.valueOf(startMs / 1000L));
+            }
+            if (endMs != null) {
+                where.append(" AND ").append(q(ctx.c("createTime"))).append(" <= ?");
+                args.add(String.valueOf(endMs / 1000L));
+            }
+        }
+
+        String orderAsc = " ORDER BY " + q(ctx.c("createTime")) + " ASC"
+                + (ctx.c("msgId") != null ? ", " + q(ctx.c("msgId")) + " ASC" : "");
+        String orderDesc = " ORDER BY " + q(ctx.c("createTime")) + " DESC"
+                + (ctx.c("msgId") != null ? ", " + q(ctx.c("msgId")) + " DESC" : "");
+
+        String sql;
+        if (latest) {
+            sql = "SELECT " + ctx.selectList + " FROM " + q(ctx.table) + " WHERE " + where
+                    + orderDesc + " LIMIT ? OFFSET ?";
+        } else {
+            sql = "SELECT " + ctx.selectList + " FROM " + q(ctx.table) + " WHERE " + where
+                    + orderAsc + " LIMIT ? OFFSET ?";
+        }
+        args.add(String.valueOf(limit));
+        args.add(String.valueOf(offset));
+
+        List<Row> rows = new ArrayList<>();
+        try (RefCursor c = RefCursor.query(ctx.db, sql, args.toArray(new String[0]))) {
+            while (c.moveToNext()) {
+                Row r = new Row();
+                if (ctx.c("msgId") != null) {
+                    r.msgId = c.getLong("msgId");
+                }
+                if (ctx.c("msgSvrId") != null) {
+                    r.msgSvrId = c.getLong("msgSvrId");
+                }
+                r.type = c.getInt("type");
+                r.isSend = c.getInt("isSend");
+                r.createTime = c.getLong("createTime");
+                r.content = c.getString("content");
+                if (ctx.c("imgPath") != null) {
+                    r.imgPath = c.getString("imgPath");
+                }
+                rows.add(r);
+            }
+        }
+        if (latest) {
+            Collections.reverse(rows);
+        }
+
+        // 群聊需要把发送者 wxid 解析成昵称/备注；在游标关闭后按需查询并缓存
+        NameLookup names = new NameLookup(ctx.db, tables);
+        String talkerName = talker.optString("name", talkerId);
+        JSONArray messages = new JSONArray();
+        for (Row r : rows) {
+            messages.put(toMessageJson(r, ctx, isGroup, talkerId, talkerName, names, includeRaw));
+        }
+
+        JSONObject query = new JSONObject();
+        query.put("target", target);
+        query.put("latest", latest);
+        query.put("limit", limit);
+        query.put("offset", offset);
+        if (startMs != null) {
+            query.put("startMs", startMs);
+        }
+        if (endMs != null) {
+            query.put("endMs", endMs);
+        }
+
+        JSONObject resp = new JSONObject();
+        resp.put("ok", true);
+        resp.put("db", ctx.path);
+        resp.put("talker", talker);
+        resp.put("query", query);
+        resp.put("count", messages.length());
+        resp.put("messages", messages);
+        return resp;
+    }
+
+    // ---------------------------------------------------------------------
+    // 数据库 / 表探测
+    // ---------------------------------------------------------------------
+
+    private static final class DbCtx {
+        final Object db;
+        final String path;
+        final String table;
+        final Map<String, String> col;
+        final String selectList;
+
+        DbCtx(Object db, String path, String table, Map<String, String> col) {
+            this.db = db;
+            this.path = path;
+            this.table = table;
+            this.col = col;
+            StringBuilder sb = new StringBuilder();
+            for (String k : new String[]{"msgId", "msgSvrId", "type", "isSend", "createTime", "talker", "content", "imgPath"}) {
+                String actual = col.get(k);
+                if (actual == null) {
+                    continue;
+                }
+                if (sb.length() > 0) {
+                    sb.append(", ");
+                }
+                sb.append(q(actual)).append(" AS ").append(q(k));
+            }
+            this.selectList = sb.toString();
+        }
+
+        String c(String key) {
+            return col.get(key);
+        }
+    }
+
+    private static DbCtx findMessageDb() {
+        List<Map.Entry<String, Object>> all = DbRegistry.snapshot();
+        List<Map.Entry<String, Object>> preferred = new ArrayList<>();
+        List<Map.Entry<String, Object>> others = new ArrayList<>();
+        for (Map.Entry<String, Object> e : all) {
+            String p = e.getKey().toLowerCase(Locale.ROOT);
+            if (looksLikeMessageDb(p)) {
+                preferred.add(e);
+            } else if (p.contains("com.tencent.mm") || p.contains("/micromsg/")) {
+                others.add(e);
+            }
+        }
+        List<Map.Entry<String, Object>> order = new ArrayList<>(preferred);
+        order.addAll(others);
+        if (order.isEmpty()) {
+            order.addAll(all);
+        }
+
+        DbCtx best = null;
+        long bestMax = Long.MIN_VALUE;
+        for (Map.Entry<String, Object> e : order) {
+            Object db = e.getValue();
+            String path = e.getKey();
+            try {
+                String table = findMessageTable(db);
+                if (table == null) {
+                    continue;
+                }
+                Map<String, String> cm = resolveCols(columns(db, table));
+                if (!hasRequiredCols(cm)) {
+                    continue;
+                }
+                long max = maxCreateTime(db, table, cm.get("createTime"));
+                if (best == null || max > bestMax) {
+                    best = new DbCtx(db, path, table, cm);
+                    bestMax = max;
+                }
+            } catch (Throwable t) {
+                // 数据库可能已关闭（如切换账号），移除引用，下次 open 时会重新捕获
+                DbRegistry.drop(path, db);
+            }
+        }
+        return best;
+    }
+
+    private static boolean looksLikeMessageDb(String lowerPath) {
+        return lowerPath.contains("enmicromsg")
+                || lowerPath.contains("/message/")
+                || lowerPath.contains("message_")
+                || lowerPath.endsWith("message.db")
+                || lowerPath.contains("/msg/");
+    }
+
+    private static String findMessageTable(Object db) throws Exception {
+        List<String> tables = listTables(db);
+        String fallback = null;
+        for (String t : tables) {
+            String l = t.toLowerCase(Locale.ROOT);
+            if (l.contains("fts")) {
+                continue;
+            }
+            boolean candidate = l.equals("message") || l.equals("msg")
+                    || l.startsWith("message_") || l.startsWith("msg_");
+            if (!candidate) {
+                continue;
+            }
+            if (!hasRequiredCols(resolveCols(columns(db, t)))) {
+                continue;
+            }
+            if (l.equals("message")) {
+                return t;
+            }
+            if (fallback == null) {
+                fallback = t;
+            }
+        }
+        return fallback;
+    }
+
+    private static List<String> listTables(Object db) throws Exception {
+        List<String> out = new ArrayList<>();
+        try (RefCursor c = RefCursor.query(db,
+                "SELECT name FROM sqlite_master WHERE type='table'", null)) {
+            while (c.moveToNext()) {
+                String n = c.getString("name");
+                if (n != null) {
+                    out.add(n);
+                }
+            }
+        }
+        return out;
+    }
+
+    private static Set<String> columns(Object db, String table) throws Exception {
+        Set<String> out = new HashSet<>();
+        try (RefCursor c = RefCursor.query(db, "PRAGMA table_info(" + q(table) + ")", null)) {
+            while (c.moveToNext()) {
+                String n = c.getString("name");
+                if (n != null) {
+                    out.add(n);
+                }
+            }
+        }
+        return out;
+    }
+
+    private static Map<String, String> resolveCols(Set<String> cols) {
+        Map<String, String> m = new HashMap<>();
+        for (String k : new String[]{"msgId", "msgSvrId", "type", "isSend", "createTime", "talker", "content", "imgPath"}) {
+            for (String c : cols) {
+                if (c.equalsIgnoreCase(k)) {
+                    m.put(k, c);
+                    break;
+                }
+            }
+        }
+        return m;
+    }
+
+    private static boolean hasRequiredCols(Map<String, String> cm) {
+        return cm.containsKey("talker") && cm.containsKey("createTime")
+                && cm.containsKey("content") && cm.containsKey("type")
+                && cm.containsKey("isSend");
+    }
+
+    private static long maxCreateTime(Object db, String table, String createTimeCol) throws Exception {
+        try (RefCursor c = RefCursor.query(db,
+                "SELECT MAX(" + q(createTimeCol) + ") AS mx FROM " + q(table), null)) {
+            if (c.moveToNext()) {
+                return c.getLong("mx");
+            }
+        }
+        return 0L;
+    }
+
+    private static String findTable(List<String> tables, String want) {
+        for (String t : tables) {
+            if (t.equalsIgnoreCase(want)) {
+                return t;
+            }
+        }
+        return null;
+    }
+
+    // ---------------------------------------------------------------------
+    // 联系人解析
+    // ---------------------------------------------------------------------
+
+    private static JSONObject resolveContact(Object db, String target, List<String> tables) throws Exception {
+        boolean looksLikeId = target.startsWith("wxid_")
+                || target.endsWith("@chatroom")
+                || "filehelper".equals(target);
+
+        String rcontact = findTable(tables, "rcontact");
+        if (rcontact == null) {
+            if (looksLikeId) {
+                return contactJson(target, target);
+            }
+            return errorJson("未找到联系人表 rcontact，无法按名称解析: " + target);
+        }
+
+        Set<String> rawCols = columns(db, rcontact);
+        Map<String, String> cm = new HashMap<>();
+        for (String k : new String[]{"username", "alias", "conRemark", "nickname"}) {
+            for (String c : rawCols) {
+                if (c.equalsIgnoreCase(k)) {
+                    cm.put(k, c);
+                    break;
+                }
+            }
+        }
+        if (!cm.containsKey("username")) {
+            if (looksLikeId) {
+                return contactJson(target, target);
+            }
+            return errorJson("rcontact 表缺少 username 字段");
+        }
+
+        List<String> sel = new ArrayList<>();
+        for (String k : new String[]{"username", "alias", "conRemark", "nickname"}) {
+            if (cm.containsKey(k)) {
+                sel.add(q(cm.get(k)));
+            }
+        }
+        String selectList = join(sel, ", ");
+
+        // 1) 精确匹配：username > alias > conRemark > nickname
+        Map<String, JSONObject> found = new LinkedHashMap<>();
+        Map<String, Integer> ranks = new HashMap<>();
+        int rank = 0;
+        for (String k : new String[]{"username", "alias", "conRemark", "nickname"}) {
+            String f = cm.get(k);
+            if (f != null) {
+                List<JSONObject> rows = selectContacts(db, rcontact, selectList, cm,
+                        q(f) + " = ?", new String[]{target}, 20);
+                for (JSONObject row : rows) {
+                    String u = row.optString("username", "");
+                    if (u.isEmpty()) {
+                        continue;
+                    }
+                    Integer old = ranks.get(u);
+                    if (old == null || rank < old) {
+                        ranks.put(u, rank);
+                        found.put(u, row);
+                    }
+                }
+            }
+            rank++;
+        }
+
+        if (!found.isEmpty()) {
+            int min = Integer.MAX_VALUE;
+            for (int r : ranks.values()) {
+                min = Math.min(min, r);
+            }
+            List<JSONObject> best = new ArrayList<>();
+            for (Map.Entry<String, JSONObject> e : found.entrySet()) {
+                if (ranks.get(e.getKey()) != null && ranks.get(e.getKey()) == min) {
+                    best.add(e.getValue());
+                }
+            }
+            if (best.size() == 1) {
+                return toContact(best.get(0));
+            }
+            return ambiguous("匹配到多个联系人，请使用更精确的备注名/昵称/微信号", best);
+        }
+
+        if (looksLikeId) {
+            return contactJson(target, target);
+        }
+
+        // 2) 模糊匹配（备注/昵称/微信号）
+        List<String> ors = new ArrayList<>();
+        List<String> likeArgs = new ArrayList<>();
+        String escaped = "%" + escapeLike(target) + "%";
+        for (String k : new String[]{"conRemark", "nickname", "alias"}) {
+            if (cm.containsKey(k)) {
+                ors.add(q(cm.get(k)) + " LIKE ? ESCAPE '\\'");
+                likeArgs.add(escaped);
+            }
+        }
+        if (ors.isEmpty()) {
+            return errorJson("未找到联系人: " + target);
+        }
+        List<JSONObject> fuzzy = selectContacts(db, rcontact, selectList, cm,
+                "(" + join(ors, " OR ") + ")", likeArgs.toArray(new String[0]), 20);
+        Map<String, JSONObject> uniq = new LinkedHashMap<>();
+        for (JSONObject row : fuzzy) {
+            String u = row.optString("username", "");
+            if (!u.isEmpty() && !uniq.containsKey(u)) {
+                uniq.put(u, row);
+            }
+        }
+        if (uniq.size() == 1) {
+            return toContact(uniq.values().iterator().next());
+        }
+        if (uniq.isEmpty()) {
+            return errorJson("未找到联系人: " + target);
+        }
+        return ambiguous("匹配到多个联系人，请使用更精确的备注名/昵称/微信号",
+                new ArrayList<>(uniq.values()));
+    }
+
+    private static List<JSONObject> selectContacts(Object db, String table, String selectList,
+                                                   Map<String, String> cm, String where,
+                                                   String[] args, int limit) throws Exception {
+        List<JSONObject> out = new ArrayList<>();
+        String sql = "SELECT " + selectList + " FROM " + q(table) + " WHERE " + where
+                + " LIMIT " + limit;
+        try (RefCursor c = RefCursor.query(db, sql, args)) {
+            while (c.moveToNext()) {
+                JSONObject o = new JSONObject();
+                for (Map.Entry<String, String> e : cm.entrySet()) {
+                    String v = c.getString(e.getValue());
+                    if (v != null && !v.isEmpty()) {
+                        o.put(e.getKey(), v);
+                    }
+                }
+                out.add(o);
+            }
+        }
+        return out;
+    }
+
+    private static JSONObject toContact(JSONObject row) {
+        String username = row.optString("username", "");
+        String name = firstNonEmpty(row.optString("conRemark", ""),
+                row.optString("nickname", ""), row.optString("alias", ""), username);
+        return contactJson(username, name);
+    }
+
+    private static JSONObject contactJson(String username, String name) {
+        JSONObject o = new JSONObject();
+        try {
+            o.put("username", username);
+            o.put("name", name == null || name.isEmpty() ? username : name);
+            o.put("isGroup", username.endsWith("@chatroom"));
+        } catch (Throwable ignored) {
+        }
+        return o;
+    }
+
+    private static JSONObject ambiguous(String msg, List<JSONObject> rows) {
+        JSONObject o = errorJson(msg);
+        try {
+            JSONArray arr = new JSONArray();
+            for (JSONObject r : rows) {
+                arr.put(toContact(r));
+            }
+            o.put("candidates", arr);
+        } catch (Throwable ignored) {
+        }
+        return o;
+    }
+
+    private static JSONObject errorJson(String msg) {
+        JSONObject o = new JSONObject();
+        try {
+            o.put("error", msg);
+        } catch (Throwable ignored) {
+        }
+        return o;
+    }
+
+    private static String escapeLike(String s) {
+        return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
+    }
+
+    // ---------------------------------------------------------------------
+    // 消息行 -> JSON
+    // ---------------------------------------------------------------------
+
+    private static final class Row {
+        long msgId;
+        long msgSvrId;
+        int type;
+        int isSend;
+        long createTime;
+        String content;
+        String imgPath;
+    }
+
+    private static JSONObject toMessageJson(Row r, DbCtx ctx, boolean isGroup,
+                                            String talkerId, String talkerName,
+                                            NameLookup names, boolean includeRaw) throws Exception {
+        String raw = r.content;
+        String text = raw == null ? "" : raw;
+
+        String senderId;
+        if (r.isSend == 1) {
+            senderId = "self";
+        } else if (isGroup) {
+            // 群消息 content 前缀为 "<发送者wxid>:\n正文"
+            int idx = text.indexOf(":\n");
+            if (r.type != 10000 && idx > 0 && idx <= 64) {
+                senderId = text.substring(0, idx);
+                text = text.substring(idx + 2);
+            } else {
+                senderId = null;
+            }
+        } else {
+            senderId = talkerId;
+        }
+
+        String senderName;
+        if (r.isSend == 1) {
+            senderName = "我";
+        } else if (senderId == null) {
+            senderName = "";
+        } else if (isGroup) {
+            senderName = names.name(senderId);
+        } else {
+            senderName = talkerName;
+        }
+
+        JSONObject m = new JSONObject();
+        if (ctx.c("msgId") != null) {
+            m.put("msgId", r.msgId);
+        }
+        if (ctx.c("msgSvrId") != null) {
+            m.put("msgSvrId", r.msgSvrId);
+        }
+        m.put("ts", r.createTime);
+        m.put("time", MessageParser.formatTime(r.createTime));
+        m.put("type", r.type);
+        m.put("typeName", MessageParser.typeName(r.type));
+        m.put("isSend", r.isSend == 1 ? 1 : 0);
+        m.put("sender", senderId == null ? JSONObject.NULL : senderId);
+        m.put("senderName", senderName);
+        m.put("content", MessageParser.render(r.type, text));
+        if (includeRaw) {
+            m.put("raw", MessageParser.truncate(raw == null ? "" : raw, 4000));
+        }
+        return m;
+    }
+
+    private static final class NameLookup {
+        private final Object db;
+        private final String table;
+        private final String selectList;
+        private final Map<String, String> cm;
+        private final Map<String, String> cache = new HashMap<>();
+
+        NameLookup(Object db, List<String> tables) {
+            this.db = db;
+            String t = findTable(tables, "rcontact");
+            Map<String, String> m = new HashMap<>();
+            String sl = "";
+            if (t != null) {
+                try {
+                    Set<String> rawCols = columns(db, t);
+                    List<String> sel = new ArrayList<>();
+                    for (String k : new String[]{"username", "alias", "conRemark", "nickname"}) {
+                        for (String c : rawCols) {
+                            if (c.equalsIgnoreCase(k)) {
+                                m.put(k, c);
+                                sel.add(q(c));
+                                break;
+                            }
+                        }
+                    }
+                    sl = join(sel, ", ");
+                } catch (Throwable ignored) {
+                    m.clear();
+                }
+            }
+            this.table = t;
+            this.cm = m;
+            this.selectList = sl;
+        }
+
+        String name(String wxid) {
+            if (wxid == null || wxid.isEmpty()) {
+                return "";
+            }
+            String cached = cache.get(wxid);
+            if (cached != null) {
+                return cached;
+            }
+            String n = wxid;
+            try {
+                if (table != null && cm.containsKey("username") && !selectList.isEmpty()) {
+                    List<JSONObject> rows = selectContacts(db, table, selectList, cm,
+                            q(cm.get("username")) + " = ?", new String[]{wxid}, 1);
+                    if (!rows.isEmpty()) {
+                        JSONObject row = rows.get(0);
+                        n = firstNonEmpty(row.optString("conRemark", ""),
+                                row.optString("nickname", ""),
+                                row.optString("alias", ""), wxid);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            cache.put(wxid, n);
+            return n;
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // 工具方法
+    // ---------------------------------------------------------------------
+
+    private static Long optEpochMs(JSONObject o, String key) {
+        if (!o.has(key) || o.isNull(key)) {
+            return null;
+        }
+        Object v = o.opt(key);
+        long n;
+        if (v instanceof Number) {
+            n = ((Number) v).longValue();
+        } else {
+            String s = String.valueOf(v).trim();
+            if (s.isEmpty()) {
+                return null;
+            }
+            try {
+                n = Long.parseLong(s);
+            } catch (Throwable t) {
+                return null;
+            }
+        }
+        if (n <= 0) {
+            return null;
+        }
+        // 兼容秒级时间戳
+        if (n < 100_000_000_000L) {
+            n *= 1000L;
+        }
+        return n;
+    }
+
+    private static String firstNonEmpty(String... vals) {
+        for (String v : vals) {
+            if (v != null && !v.isEmpty()) {
+                return v;
+            }
+        }
+        return "";
+    }
+
+    private static String join(List<String> list, String sep) {
+        StringBuilder sb = new StringBuilder();
+        for (String s : list) {
+            if (sb.length() > 0) {
+                sb.append(sep);
+            }
+            sb.append(s);
+        }
+        return sb.toString();
+    }
+
+    private static String q(String ident) {
+        return "\"" + ident.replace("\"", "\"\"") + "\"";
+    }
+}

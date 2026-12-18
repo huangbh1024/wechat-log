@@ -1,0 +1,751 @@
+package com.huangbh.wxlog.ui;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.Typeface;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.InputType;
+import android.view.View;
+import android.view.WindowInsets;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import com.huangbh.wxlog.Config;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.UUID;
+
+/**
+ * 极简界面：
+ * 1) 填写目标 + 可选时间段 -> 向微信进程内模块发广播 -> 展示聊天记录 JSON；
+ * 2) 填写 Anthropic API Key -> 调用 Claude 对最近一次查询结果做总结 -> 本地渲染总结卡片 PNG。
+ */
+public final class MainActivity extends Activity {
+
+    private static final String PREFS = Config.PREFS;
+
+    private EditText targetInput;
+    private EditText startInput;
+    private EditText endInput;
+    private EditText limitInput;
+    private RadioGroup aiProviderGroup;
+    private RadioButton aiProviderAnthropic;
+    private RadioButton aiProviderOpenAi;
+    private EditText aiBaseUrlInput;
+    private EditText aiModelInput;
+    private EditText apiKeyInput;
+    private TextView aiConfigStatusView;
+    private boolean loadingAiConfig = false;
+    private String lastAiProvider = AiConfig.PROVIDER_ANTHROPIC;
+    private CheckBox autoEnabledCheck;
+    private EditText autoKeywordInput;
+    private EditText autoWindowInput;
+    private EditText autoWhitelistInput;
+    private TextView autoStatusView;
+    private TextView revokedStatusView;
+    private Button queryButton;
+    private Button aiButton;
+    private TextView statusView;
+    private TextView outputView;
+    private ImageView imageView;
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private String pendingRequestId;
+
+    /** 最近一次成功查询到的聊天记录 JSON，用于 AI 总结 */
+    private JSONObject latestQueryResult;
+    private Bitmap lastSummaryBitmap;
+
+    private final BroadcastReceiver revokedReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent != null && Config.ACTION_REVOKED_SAVED.equals(intent.getAction())) {
+                refreshRevokedStatus();
+            }
+        }
+    };
+
+    private final BroadcastReceiver savedReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent == null || !Config.ACTION_RESULT_SAVED.equals(intent.getAction())) {
+                return;
+            }
+            String rid = intent.getStringExtra("requestId");
+            String path = intent.getStringExtra("path");
+            if (rid != null && rid.equals(pendingRequestId) && path != null) {
+                showResultFile(path);
+            }
+        }
+    };
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        setContentView(buildRoot());
+        loadAiConfig();
+        loadAutoSettings();
+        requestNotificationPermissionIfNeeded();
+        refreshRevokedStatus();
+        loadLatestResultIfAny();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        refreshAutoStatus();
+    }
+
+    private void requestNotificationPermissionIfNeeded() {
+        try {
+            if (Build.VERSION.SDK_INT >= 33
+                    && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1001);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        IntentFilter f = new IntentFilter(Config.ACTION_RESULT_SAVED);
+        IntentFilter f2 = new IntentFilter(Config.ACTION_REVOKED_SAVED);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(savedReceiver, f, Context.RECEIVER_NOT_EXPORTED);
+            registerReceiver(revokedReceiver, f2, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(savedReceiver, f);
+            registerReceiver(revokedReceiver, f2);
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        try {
+            unregisterReceiver(savedReceiver);
+        } catch (Throwable ignored) {
+        }
+        try {
+            unregisterReceiver(revokedReceiver);
+        } catch (Throwable ignored) {
+        }
+        handler.removeCallbacksAndMessages(null);
+    }
+
+    private View buildRoot() {
+        int pad = dp(16);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(0xFFF7F7F7);
+        root.setPadding(pad, pad, pad, pad);
+        root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+            @Override
+            public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                int top = insets.getSystemWindowInsetTop();
+                int bottom = insets.getSystemWindowInsetBottom();
+                v.setPadding(pad, pad + top, pad, pad + bottom);
+                return insets;
+            }
+        });
+
+        root.addView(label("目标（备注名 / 昵称 / 微信号 / 群名称）"));
+        targetInput = input("例如：文件传输助手、张三 或 群名称");
+        root.addView(targetInput);
+
+        root.addView(label("开始时间（可选，留空表示不限）"));
+        startInput = input("yyyy-MM-dd 或 yyyy-MM-dd HH:mm");
+        root.addView(startInput);
+
+        root.addView(label("结束时间（可选，留空表示至今）"));
+        endInput = input("yyyy-MM-dd 或 yyyy-MM-dd HH:mm");
+        root.addView(endInput);
+
+        root.addView(label("条数上限（1-1000，默认 50）"));
+        limitInput = input("50");
+        limitInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        root.addView(limitInput);
+
+        queryButton = new Button(this);
+        queryButton.setText("查询聊天记录");
+        queryButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                onQueryClicked();
+            }
+        });
+        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        btnLp.topMargin = dp(12);
+        root.addView(queryButton, btnLp);
+
+        root.addView(label("AI 配置（Base URL / Model / API Key 均可在本机修改）"));
+
+        aiProviderGroup = new RadioGroup(this);
+        aiProviderGroup.setOrientation(RadioGroup.HORIZONTAL);
+        aiProviderAnthropic = new RadioButton(this);
+        aiProviderAnthropic.setText("Anthropic 协议");
+        aiProviderAnthropic.setId(View.generateViewId());
+        aiProviderOpenAi = new RadioButton(this);
+        aiProviderOpenAi.setText("OpenAI 兼容（DeepSeek 等）");
+        aiProviderOpenAi.setId(View.generateViewId());
+        aiProviderGroup.addView(aiProviderAnthropic);
+        aiProviderGroup.addView(aiProviderOpenAi);
+        root.addView(aiProviderGroup);
+        aiProviderGroup.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(RadioGroup group, int checkedId) {
+                if (loadingAiConfig) {
+                    return;
+                }
+                String newProvider = checkedId == aiProviderOpenAi.getId()
+                        ? AiConfig.PROVIDER_OPENAI : AiConfig.PROVIDER_ANTHROPIC;
+                if (!newProvider.equals(lastAiProvider)) {
+                    String curBase = aiBaseUrlInput.getText().toString().trim();
+                    String curModel = aiModelInput.getText().toString().trim();
+                    if (curBase.isEmpty() || curBase.equals(AiConfig.defaultBaseUrl(lastAiProvider))) {
+                        aiBaseUrlInput.setText(AiConfig.defaultBaseUrl(newProvider));
+                    }
+                    if (curModel.isEmpty() || curModel.equals(AiConfig.defaultModel(lastAiProvider))) {
+                        aiModelInput.setText(AiConfig.defaultModel(newProvider));
+                    }
+                    lastAiProvider = newProvider;
+                }
+            }
+        });
+
+        root.addView(label("Base URL"));
+        aiBaseUrlInput = input("Anthropic: https://api.anthropic.com；DeepSeek: https://api.deepseek.com");
+        root.addView(aiBaseUrlInput);
+
+        root.addView(label("Model"));
+        aiModelInput = input("例如 claude-opus-5-5 / deepseek-chat / deepseek-4.1");
+        root.addView(aiModelInput);
+
+        root.addView(label("API Key（仅保存在本机）"));
+        apiKeyInput = input("sk-...");
+        apiKeyInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        apiKeyInput.setSingleLine(true);
+        root.addView(apiKeyInput);
+
+        Button saveAiButton = new Button(this);
+        saveAiButton.setText("保存 AI 配置");
+        saveAiButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                onSaveAiConfig();
+            }
+        });
+        root.addView(saveAiButton, btnLp);
+
+        aiConfigStatusView = new TextView(this);
+        aiConfigStatusView.setTextSize(12);
+        aiConfigStatusView.setTextColor(0xFF555555);
+        aiConfigStatusView.setPadding(0, dp(4), 0, dp(4));
+        root.addView(aiConfigStatusView);
+
+        aiButton = new Button(this);
+        aiButton.setText("AI 分析总结并生成图片");
+        aiButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                onAiClicked();
+            }
+        });
+        root.addView(aiButton, btnLp);
+
+        root.addView(label("自动触发（群聊有人 @我 并包含关键词时，自动总结并生成图片）"));
+        autoEnabledCheck = new CheckBox(this);
+        autoEnabledCheck.setText("启用自动总结（仅生成图片并发通知，不自动发消息）");
+        root.addView(autoEnabledCheck);
+
+        root.addView(label("触发关键词（消息内容需包含）"));
+        autoKeywordInput = input("总结");
+        root.addView(autoKeywordInput);
+
+        root.addView(label("统计时间范围（分钟，统计触发前多久的群聊）"));
+        autoWindowInput = input("60");
+        autoWindowInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        root.addView(autoWindowInput);
+
+        root.addView(label("群白名单（群名称或 xxx@chatroom，逗号/换行分隔；留空 = 不限群）"));
+        autoWhitelistInput = input("例如：项目讨论群, 家人群");
+        root.addView(autoWhitelistInput);
+
+        Button saveAutoButton = new Button(this);
+        saveAutoButton.setText("保存自动触发设置");
+        saveAutoButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                onSaveAutoSettings();
+            }
+        });
+        root.addView(saveAutoButton, btnLp);
+
+        autoStatusView = new TextView(this);
+        autoStatusView.setTextSize(12);
+        autoStatusView.setTextColor(0xFF555555);
+        autoStatusView.setPadding(0, dp(4), 0, dp(4));
+        root.addView(autoStatusView);
+
+        root.addView(label("防撤回留痕（只记录撤回前原文，不改变微信聊天显示）"));
+        Button showRevokedButton = new Button(this);
+        showRevokedButton.setText("查看已留痕的撤回消息");
+        showRevokedButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showRevokedList();
+            }
+        });
+        root.addView(showRevokedButton, btnLp);
+
+        revokedStatusView = new TextView(this);
+        revokedStatusView.setTextSize(12);
+        revokedStatusView.setTextColor(0xFF555555);
+        revokedStatusView.setPadding(0, dp(4), 0, dp(4));
+        root.addView(revokedStatusView);
+
+        statusView = new TextView(this);
+        statusView.setText("提示：时间段两项都留空 = 获取最近 N 条记录。");
+        statusView.setTextSize(13);
+        statusView.setPadding(0, dp(8), 0, dp(8));
+        root.addView(statusView);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        LinearLayout scrollContent = new LinearLayout(this);
+        scrollContent.setOrientation(LinearLayout.VERTICAL);
+
+        outputView = new TextView(this);
+        outputView.setTypeface(Typeface.MONOSPACE);
+        outputView.setTextSize(11);
+        outputView.setTextIsSelectable(true);
+        scrollContent.addView(outputView);
+
+        imageView = new ImageView(this);
+        imageView.setAdjustViewBounds(true);
+        imageView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        LinearLayout.LayoutParams imgLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        imgLp.topMargin = dp(12);
+        scrollContent.addView(imageView, imgLp);
+
+        scroll.addView(scrollContent);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+        root.addView(scroll, lp);
+
+        return root;
+    }
+
+    private TextView label(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(13);
+        tv.setPadding(0, dp(8), 0, dp(2));
+        return tv;
+    }
+
+    private EditText input(String hint) {
+        EditText et = new EditText(this);
+        et.setHint(hint);
+        et.setSingleLine(true);
+        return et;
+    }
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private AiConfig readAiConfigFromUi() {
+        String provider = aiProviderOpenAi.isChecked()
+                ? AiConfig.PROVIDER_OPENAI : AiConfig.PROVIDER_ANTHROPIC;
+        String baseUrl = aiBaseUrlInput.getText().toString().trim();
+        if (baseUrl.isEmpty()) {
+            baseUrl = AiConfig.defaultBaseUrl(provider);
+        }
+        String model = aiModelInput.getText().toString().trim();
+        if (model.isEmpty()) {
+            model = AiConfig.defaultModel(provider);
+        }
+        return new AiConfig(provider, baseUrl, model, apiKeyInput.getText().toString().trim());
+    }
+
+    private void loadAiConfig() {
+        try {
+            loadingAiConfig = true;
+            AiConfig cfg = AiConfig.load(this);
+            if (AiConfig.PROVIDER_OPENAI.equals(cfg.provider)) {
+                aiProviderOpenAi.setChecked(true);
+            } else {
+                aiProviderAnthropic.setChecked(true);
+            }
+            aiBaseUrlInput.setText(cfg.baseUrl);
+            aiModelInput.setText(cfg.model);
+            apiKeyInput.setText(cfg.apiKey);
+            lastAiProvider = cfg.provider;
+            loadingAiConfig = false;
+            aiConfigStatusView.setText("当前协议: "
+                    + (cfg.isOpenAiCompatible() ? "OpenAI 兼容" : "Anthropic")
+                    + " · 模型: " + cfg.model);
+        } catch (Throwable ignored) {
+            loadingAiConfig = false;
+        }
+    }
+
+    private void onSaveAiConfig() {
+        try {
+            AiConfig cfg = readAiConfigFromUi();
+            cfg.validate();
+            AiConfig.save(this, cfg);
+            aiBaseUrlInput.setText(cfg.baseUrl);
+            aiModelInput.setText(cfg.model);
+            aiConfigStatusView.setText("AI 配置已保存 · 协议: "
+                    + (cfg.isOpenAiCompatible() ? "OpenAI 兼容" : "Anthropic")
+                    + " · " + cfg.baseUrl + " · 模型: " + cfg.model);
+            statusView.setText("AI 配置已保存（仅保存在本机）");
+        } catch (Throwable t) {
+            String msg = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+            aiConfigStatusView.setText("AI 配置无效: " + msg);
+            statusView.setText("AI 配置无效: " + msg);
+        }
+    }
+
+    private void loadAutoSettings() {
+        try {
+            SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+            autoEnabledCheck.setChecked(sp.getBoolean(Config.PREF_AUTO_ENABLED, false));
+            autoKeywordInput.setText(sp.getString(Config.PREF_AUTO_KEYWORD, "总结"));
+            autoWindowInput.setText(sp.getString(Config.PREF_AUTO_WINDOW_MIN, "60"));
+            autoWhitelistInput.setText(sp.getString(Config.PREF_AUTO_WHITELIST, ""));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void onSaveAutoSettings() {
+        try {
+            boolean enabled = autoEnabledCheck.isChecked();
+            String kw = autoKeywordInput.getText().toString().trim();
+            if (kw.isEmpty()) {
+                kw = "总结";
+                autoKeywordInput.setText(kw);
+            }
+            int wm = 60;
+            try {
+                wm = Integer.parseInt(autoWindowInput.getText().toString().trim());
+            } catch (Throwable ignored) {
+            }
+            if (wm <= 0 || wm > 1440) {
+                wm = 60;
+                autoWindowInput.setText("60");
+            }
+            String wl = autoWhitelistInput.getText().toString().trim();
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putBoolean(Config.PREF_AUTO_ENABLED, enabled)
+                    .putString(Config.PREF_AUTO_KEYWORD, kw)
+                    .putString(Config.PREF_AUTO_WINDOW_MIN, String.valueOf(wm))
+                    .putString(Config.PREF_AUTO_WHITELIST, wl)
+                    .apply();
+            autoStatusView.setText("自动触发设置已保存" + (enabled ? "（已启用）" : "（未启用）"));
+            if (enabled) {
+                requestNotificationPermissionIfNeeded();
+            }
+        } catch (Throwable t) {
+            autoStatusView.setText("保存失败: " + t);
+        }
+    }
+
+    private void refreshRevokedStatus() {
+        try {
+            if (revokedStatusView == null) {
+                return;
+            }
+            int n = RevokedStore.count(this);
+            revokedStatusView.setText("已留痕 " + n + " 条被撤回消息");
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void showRevokedList() {
+        try {
+            JSONArray arr = RevokedStore.list(this);
+            JSONObject resp = new JSONObject();
+            resp.put("ok", true);
+            resp.put("count", arr.length());
+            resp.put("messages", arr);
+            outputView.setText(resp.toString(2));
+            statusView.setText("已留痕撤回消息共 " + arr.length() + " 条");
+            refreshRevokedStatus();
+        } catch (Throwable t) {
+            statusView.setText("读取留痕失败: " + t);
+        }
+    }
+
+    private void refreshAutoStatus() {
+        try {
+            SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+            String st = sp.getString("last_auto_status", "");
+            if (!st.isEmpty() && autoStatusView != null) {
+                autoStatusView.setText("最近自动任务: " + st);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // 查询聊天记录
+    // ---------------------------------------------------------------------
+
+    private void onQueryClicked() {
+        String target = targetInput.getText().toString().trim();
+        if (target.isEmpty()) {
+            statusView.setText("请先填写目标（备注名/昵称/微信号/群名称）。");
+            return;
+        }
+        long startMs;
+        long endMs;
+        boolean hasStart = false;
+        boolean hasEnd = false;
+        try {
+            Long s = parseTime(startInput.getText().toString(), false);
+            Long e = parseTime(endInput.getText().toString(), true);
+            if (s != null) {
+                startMs = s;
+                hasStart = true;
+            } else {
+                startMs = 0;
+            }
+            if (e != null) {
+                endMs = e;
+                hasEnd = true;
+            } else {
+                endMs = 0;
+            }
+            if (hasStart && hasEnd && startMs > endMs) {
+                statusView.setText("开始时间不能晚于结束时间。");
+                return;
+            }
+        } catch (Throwable t) {
+            statusView.setText("时间格式错误，请使用 yyyy-MM-dd 或 yyyy-MM-dd HH:mm。");
+            return;
+        }
+
+        int limit = 50;
+        try {
+            String ls = limitInput.getText().toString().trim();
+            if (!ls.isEmpty()) {
+                limit = Integer.parseInt(ls);
+            }
+        } catch (Throwable ignored) {
+        }
+        limit = Math.max(1, Math.min(Config.MAX_LIMIT, limit));
+
+        try {
+            JSONObject req = new JSONObject();
+            req.put("target", target);
+            if (hasStart) {
+                req.put("start", startMs);
+            }
+            if (hasEnd) {
+                req.put("end", endMs);
+            }
+            req.put("limit", limit);
+
+            final String id = UUID.randomUUID().toString();
+            pendingRequestId = id;
+            latestQueryResult = null;
+
+            Intent i = new Intent(Config.ACTION_QUERY);
+            i.setPackage(Config.WECHAT_PACKAGE);
+            i.putExtra("requestId", id);
+            i.putExtra("token", Config.TOKEN);
+            i.putExtra("request", req.toString());
+            sendBroadcast(i);
+
+            statusView.setText("已发送查询请求，等待微信进程响应…");
+            handler.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    if (id.equals(pendingRequestId)) {
+                        statusView.setText("等待超时。请确认：1) 已在 LSPosed/Vector 中启用本模块并勾选微信；"
+                                + "2) 已重启微信并登录；3) 微信版本未被系统限制后台广播。");
+                    }
+                }
+            }, 8000L);
+        } catch (Throwable t) {
+            statusView.setText("发送请求失败: " + t);
+        }
+    }
+
+    private void showResultFile(String path) {
+        try {
+            File f = new File(path);
+            String raw = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+            JSONObject obj = new JSONObject(raw);
+            String pretty = obj.toString(2);
+            if (obj.optBoolean("ok", false)) {
+                statusView.setText("查询成功，共 " + obj.optInt("count", 0) + " 条（已保存到 " + path + "）");
+                latestQueryResult = obj;
+            } else {
+                String err = obj.optString("error", "未知错误");
+                if (obj.has("candidates")) {
+                    err += "\n候选: " + obj.optJSONArray("candidates");
+                }
+                statusView.setText("查询失败: " + err);
+                latestQueryResult = null;
+            }
+            outputView.setText(pretty);
+        } catch (Throwable t) {
+            statusView.setText("读取结果失败: " + t);
+        }
+    }
+
+    private void loadLatestResultIfAny() {
+        try {
+            File dir = new File(getFilesDir(), "results");
+            File[] files = dir.listFiles();
+            if (files == null || files.length == 0) {
+                return;
+            }
+            File newest = null;
+            for (File f : files) {
+                if (!f.isFile() || !f.getName().endsWith(".json")) {
+                    continue;
+                }
+                if (newest == null || f.lastModified() > newest.lastModified()) {
+                    newest = f;
+                }
+            }
+            if (newest != null) {
+                outputView.setText("（上次查询结果）\n");
+                showResultFile(newest.getAbsolutePath());
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // AI 总结 + 生成图片
+    // ---------------------------------------------------------------------
+
+    private void onAiClicked() {
+        if (latestQueryResult == null) {
+            statusView.setText("请先在上方成功查询一次聊天记录，再进行 AI 总结。");
+            return;
+        }
+        final AiConfig cfg;
+        try {
+            cfg = readAiConfigFromUi();
+            cfg.validate();
+            AiConfig.save(this, cfg);
+        } catch (Throwable t) {
+            String msg = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+            statusView.setText("AI 配置不完整: " + msg);
+            return;
+        }
+
+        final JSONObject queryResult = latestQueryResult;
+        final Context appCtx = getApplicationContext();
+        aiButton.setEnabled(false);
+        queryButton.setEnabled(false);
+        statusView.setText("正在调用 Claude 分析总结，请稍候（30 秒到 2 分钟）…");
+
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    final JSONObject summary = AiSummaryEngine.summarize(appCtx, cfg, queryResult);
+                    final Bitmap bmp = SummaryImageRenderer.render(summary);
+                    final String where = SummaryImageRenderer.savePng(appCtx, bmp);
+                    handler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            finishAiSuccess(summary, bmp, where);
+                        }
+                    });
+                } catch (final Throwable t) {
+                    handler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            aiButton.setEnabled(true);
+                            queryButton.setEnabled(true);
+                            String msg = t.getMessage();
+                            if (msg == null || msg.isEmpty()) {
+                                msg = t.getClass().getSimpleName();
+                            }
+                            statusView.setText("AI 分析失败: " + msg);
+                        }
+                    });
+                }
+            }
+        }, "wxlog-ai").start();
+    }
+
+    private void finishAiSuccess(JSONObject summary, Bitmap bmp, String where) {
+        aiButton.setEnabled(true);
+        queryButton.setEnabled(true);
+        lastSummaryBitmap = bmp;
+        imageView.setImageBitmap(bmp);
+        try {
+            outputView.setText(summary.toString(2));
+        } catch (Throwable ignored) {
+        }
+        statusView.setText("AI 总结完成，图片已保存到 " + where);
+        Toast.makeText(this, "总结图片已生成", Toast.LENGTH_SHORT).show();
+    }
+
+    private static Long parseTime(String raw, boolean isEnd) {
+        if (raw == null) {
+            return null;
+        }
+        String s = raw.trim();
+        if (s.isEmpty()) {
+            return null;
+        }
+        LocalDateTime dt;
+        if (s.matches("\\d{4}-\\d{2}-\\d{2}")) {
+            LocalDate d = LocalDate.parse(s, DateTimeFormatter.ofPattern("yyyy-MM-dd"));
+            dt = d.atStartOfDay();
+            if (isEnd) {
+                dt = d.plusDays(1).atStartOfDay().minusSeconds(1);
+            }
+        } else if (s.matches("\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}")) {
+            dt = LocalDateTime.parse(s, DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
+        } else {
+            dt = LocalDateTime.parse(s, DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"));
+            if (isEnd) {
+                dt = dt.withSecond(59);
+            }
+        }
+        return dt.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+    }
+}
