@@ -85,7 +85,8 @@ echo "sdk.dir=/path/to/android-sdk" > local.properties
    - **条数上限**：1–1000
 6. 点击「查询聊天记录」，结果 JSON 会显示在界面上，并保存到 APP 私有目录 `files/results/<requestId>.json`。
 
-> 若提示等待超时：确认微信已重启并登录、模块作用域包含微信；用 `adb logcat -s WxLog` 查看模块安装 hook / 注册接收器的日志。
+> 若提示等待超时：先点击 APP 内的「连接诊断（检查模块是否生效）」按钮，微信进程会回传 `pong` 状态（hookInstalled / openHooked / insertHooked / dbCount / 微信版本）。
+> 再确认模块作用域包含微信并已强制停止、重启微信；也可用 `adb logcat -s WxLog` 查看模块日志（`Application.onCreate hook installed` / `WCDB open hooks installed` / `query receiver registered`）。
 
 ## 6. AI 分析与生成总结图片
 

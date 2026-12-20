@@ -25,6 +25,8 @@ final class WcdbHook {
 
     private static final Object LOCK = new Object();
     private static volatile boolean installed = false;
+    private static volatile int openHookedCount = 0;
+    private static volatile boolean insertHooked = false;
     private static volatile ClassLoader wechatLoader = null;
 
     static void install(ClassLoader loader) {
@@ -109,14 +111,28 @@ final class WcdbHook {
             try {
                 java.util.Set<XC_MethodHook.Unhook> set =
                         XposedBridge.hookAllMethods(dbClass, "insertWithOnConflict", insertCallback);
+                insertHooked = set != null && !set.isEmpty();
                 safeWarn("WCDB insert hook installed: " + (set == null ? 0 : set.size()));
             } catch (Throwable t) {
                 safeWarn("hook insertWithOnConflict failed: " + t);
             }
 
             installed = hooked > 0;
+            openHookedCount = hooked;
             safeWarn("WCDB open hooks installed: " + hooked);
         }
+    }
+
+    static boolean isInstalled() {
+        return installed;
+    }
+
+    static int getOpenHookedCount() {
+        return openHookedCount;
+    }
+
+    static boolean isInsertHooked() {
+        return insertHooked;
     }
 
     static String pathOf(Object db) {

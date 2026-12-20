@@ -11,6 +11,8 @@ public final class Config {
     public static final String WECHAT_PACKAGE = "com.tencent.mm";
 
     public static final String ACTION_QUERY = "com.huangbh.wxlog.ACTION_QUERY";
+    /** 连接诊断：微信进程内模块收到后立即回 pong 状态 */
+    public static final String ACTION_PING = "com.huangbh.wxlog.ACTION_PING";
     public static final String ACTION_RESULT = "com.huangbh.wxlog.ACTION_RESULT";
     public static final String ACTION_RESULT_SAVED = "com.huangbh.wxlog.ACTION_RESULT_SAVED";
 

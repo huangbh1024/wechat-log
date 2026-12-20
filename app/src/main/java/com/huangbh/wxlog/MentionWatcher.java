@@ -138,10 +138,12 @@ final class MentionWatcher {
             String talkerName = lookupName(db, talker);
             long ts = normalizeSeconds(createTime);
 
-            Context ctx = null;
-            try {
-                ctx = AndroidAppHelper.currentApplication();
-            } catch (Throwable ignored) {
+            Context ctx = ReceiverRegistrar.getAppContext();
+            if (ctx == null) {
+                try {
+                    ctx = AndroidAppHelper.currentApplication();
+                } catch (Throwable ignored) {
+                }
             }
             if (ctx == null) {
                 return;

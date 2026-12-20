@@ -30,7 +30,9 @@ final class QueryReceiver extends BroadcastReceiver {
             if (context == null || intent == null) {
                 return;
             }
-            if (!Config.ACTION_QUERY.equals(intent.getAction())) {
+            String action = intent.getAction();
+            boolean isPing = Config.ACTION_PING.equals(action);
+            if (!Config.ACTION_QUERY.equals(action) && !isPing) {
                 return;
             }
             if (!Config.TOKEN.equals(intent.getStringExtra("token"))) {
@@ -51,12 +53,18 @@ final class QueryReceiver extends BroadcastReceiver {
             final Context appCtx = context.getApplicationContext() != null
                     ? context.getApplicationContext() : context;
 
+            final Context contextForPing = context;
+
             EXECUTOR.execute(() -> {
                 String result;
                 try {
-                    JSONObject req = requestJson == null
-                            ? new JSONObject() : new JSONObject(requestJson);
-                    result = QueryEngine.execute(req).toString();
+                    if (isPing) {
+                        result = buildPong(contextForPing).toString();
+                    } else {
+                        JSONObject req = requestJson == null
+                                ? new JSONObject() : new JSONObject(requestJson);
+                        result = QueryEngine.execute(req).toString();
+                    }
                 } catch (Throwable t) {
                     result = QueryEngine.failJson("查询失败: "
                             + t.getClass().getSimpleName() + ": " + t.getMessage());
@@ -74,6 +82,35 @@ final class QueryReceiver extends BroadcastReceiver {
         } catch (Throwable t) {
             log("onReceive error: " + t);
         }
+    }
+
+    private static JSONObject buildPong(Context context) throws Exception {
+        JSONObject o = new JSONObject();
+        o.put("ok", true);
+        o.put("type", "pong");
+        o.put("sdkInt", Build.VERSION.SDK_INT);
+        o.put("hookInstalled", WcdbHook.isInstalled());
+        o.put("openHooked", WcdbHook.getOpenHookedCount());
+        o.put("insertHooked", WcdbHook.isInsertHooked());
+        o.put("dbCount", DbRegistry.size());
+        o.put("receiverRegistered", ReceiverRegistrar.isRegistered());
+        String version = "";
+        String pkg = "";
+        try {
+            pkg = context.getPackageName();
+            Object info = context.getPackageManager().getPackageInfo(pkg, 0);
+            if (info != null) {
+                Object v = info.getClass().getField("versionName").get(info);
+                if (v != null) {
+                    version = String.valueOf(v);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        o.put("wechatVersion", version);
+        o.put("processPackage", pkg);
+        o.put("timestamp", System.currentTimeMillis());
+        return o;
     }
 
     private static void log(String msg) {
