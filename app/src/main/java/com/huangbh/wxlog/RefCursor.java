@@ -86,6 +86,16 @@ final class RefCursor implements Closeable {
         return r instanceof Integer ? (Integer) r : -1;
     }
 
+    String[] getColumnNames() {
+        try {
+            Method m = cls.getMethod("getColumnNames");
+            Object r = invoke(m, cursor);
+            return r instanceof String[] ? (String[]) r : new String[0];
+        } catch (Throwable t) {
+            return new String[0];
+        }
+    }
+
     boolean hasColumn(String col) {
         try {
             return index(col) >= 0;

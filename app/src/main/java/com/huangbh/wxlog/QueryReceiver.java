@@ -90,9 +90,20 @@ final class QueryReceiver extends BroadcastReceiver {
         o.put("type", "pong");
         o.put("sdkInt", Build.VERSION.SDK_INT);
         o.put("hookInstalled", WcdbHook.isInstalled());
+        o.put("wcdbClassFound", WcdbHook.isWcdbClassFound());
         o.put("openHooked", WcdbHook.getOpenHookedCount());
+        o.put("stdOpenHooked", WcdbHook.getStdOpenHookedCount());
         o.put("insertHooked", WcdbHook.isInsertHooked());
+        o.put("lastHookError", WcdbHook.getLastError());
         o.put("dbCount", DbRegistry.size());
+        o.put("processName", readProcessName());
+        org.json.JSONArray paths = new org.json.JSONArray();
+        for (java.util.Map.Entry<String, Object> e : DbRegistry.snapshot()) {
+            if (paths.length() < 20) {
+                paths.put(e.getKey());
+            }
+        }
+        o.put("dbPaths", paths);
         o.put("receiverRegistered", ReceiverRegistrar.isRegistered());
         String version = "";
         String pkg = "";
@@ -111,6 +122,24 @@ final class QueryReceiver extends BroadcastReceiver {
         o.put("processPackage", pkg);
         o.put("timestamp", System.currentTimeMillis());
         return o;
+    }
+
+    private static String readProcessName() {
+        try {
+            byte[] buf = new byte[256];
+            try (java.io.FileInputStream in = new java.io.FileInputStream("/proc/self/cmdline")) {
+                int n = in.read(buf);
+                if (n > 0) {
+                    int end = 0;
+                    while (end < n && buf[end] != 0) {
+                        end++;
+                    }
+                    return new String(buf, 0, end, java.nio.charset.StandardCharsets.UTF_8);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return "";
     }
 
     private static void log(String msg) {

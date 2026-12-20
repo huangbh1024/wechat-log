@@ -26,7 +26,10 @@ final class WcdbHook {
     private static final Object LOCK = new Object();
     private static volatile boolean installed = false;
     private static volatile int openHookedCount = 0;
+    private static volatile int stdOpenHookedCount = 0;
     private static volatile boolean insertHooked = false;
+    private static volatile boolean wcdbClassFound = false;
+    private static volatile String lastError = "";
     private static volatile ClassLoader wechatLoader = null;
 
     static void install(ClassLoader loader) {
@@ -35,11 +38,17 @@ final class WcdbHook {
                 return;
             }
             wechatLoader = loader;
-            Class<?> dbClass;
+            Class<?> dbClass = null;
             try {
                 dbClass = XposedHelpers.findClass(WCDB_DB_CLASS, loader);
+                wcdbClassFound = true;
             } catch (Throwable t) {
-                XposedEntry.safeLog("WCDB class not found: " + t);
+                lastError = "WCDB class not found: " + t;
+                XposedEntry.safeLog(lastError);
+            }
+            if (dbClass == null) {
+                // WCDB 类找不到时也尝试标准 SQLite（兼容未来数据库层变化），不直接返回
+                installStdSqlite(loader);
                 return;
             }
 
@@ -117,10 +126,58 @@ final class WcdbHook {
                 safeWarn("hook insertWithOnConflict failed: " + t);
             }
 
-            installed = hooked > 0;
             openHookedCount = hooked;
+            installStdSqlite(loader);
+            installed = hooked > 0 || stdOpenHookedCount > 0;
             safeWarn("WCDB open hooks installed: " + hooked);
         }
+    }
+
+    private static void installStdSqlite(ClassLoader loader) {
+        try {
+            Class<?> stdClass = XposedHelpers.findClass("android.database.sqlite.SQLiteDatabase", loader);
+            final XC_MethodHook cb = new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        Object db = param.getResult();
+                        if (db != null) {
+                            String path = pathOf(db);
+                            if (path != null && !path.isEmpty()) {
+                                DbRegistry.offer(db, path);
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            };
+            int std = 0;
+            for (String name : OPEN_METHODS) {
+                try {
+                    java.util.Set<XC_MethodHook.Unhook> set = XposedBridge.hookAllMethods(stdClass, name, cb);
+                    if (set != null) {
+                        std += set.size();
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            stdOpenHookedCount = std;
+            safeWarn("std SQLite open hooks installed: " + std);
+        } catch (Throwable t) {
+            safeWarn("installStdSqlite failed: " + t);
+        }
+    }
+
+    static boolean isWcdbClassFound() {
+        return wcdbClassFound;
+    }
+
+    static int getStdOpenHookedCount() {
+        return stdOpenHookedCount;
+    }
+
+    static String getLastError() {
+        return lastError;
     }
 
     static boolean isInstalled() {

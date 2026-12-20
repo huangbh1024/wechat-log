@@ -27,6 +27,14 @@ public final class XposedEntry implements IXposedHookLoadPackage {
         if (lpparam.classLoader == null) {
             return;
         }
+        // 只在微信主进程工作：子进程没有消息数据库，注册接收器会抢答错误结果
+        String processName = lpparam.processName;
+        if (processName != null && !processName.isEmpty()
+                && !Config.WECHAT_PACKAGE.equals(processName)) {
+            safeLog("skip non-main process: " + processName);
+            return;
+        }
+        safeLog("module loading in main process");
         try {
             WcdbHook.install(lpparam.classLoader);
         } catch (Throwable t) {
