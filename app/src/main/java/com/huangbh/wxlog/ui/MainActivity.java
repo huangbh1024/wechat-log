@@ -79,6 +79,7 @@ public final class MainActivity extends Activity {
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private String pendingRequestId;
+    private boolean pendingIsPing = false;
 
     /** 最近一次成功查询到的聊天记录 JSON，用于 AI 总结 */
     private JSONObject latestQueryResult;
@@ -219,6 +220,16 @@ public final class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         btnLp.topMargin = dp(12);
         root.addView(queryButton, btnLp);
+
+        Button pingButton = new Button(this);
+        pingButton.setText("连接诊断（检查模块是否生效）");
+        pingButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                onPingClicked();
+            }
+        });
+        root.addView(pingButton, btnLp);
 
         root.addView(label("AI 配置（Base URL / Model / API Key 均可在本机修改）"));
 
@@ -600,6 +611,7 @@ public final class MainActivity extends Activity {
 
             final String id = UUID.randomUUID().toString();
             pendingRequestId = id;
+            pendingIsPing = false;
             latestQueryResult = null;
 
             Intent i = new Intent(Config.ACTION_QUERY);
@@ -615,16 +627,44 @@ public final class MainActivity extends Activity {
             handler.postDelayed(new Runnable() {
                 @Override
                 public void run() {
-                    if (id.equals(pendingRequestId)) {
+                    if (id.equals(pendingRequestId) && !pendingIsPing) {
                         statusView.setText("等待超时。请确认：1) 已在 LSPosed/Vector 中启用本模块并勾选微信；"
-                                + "2) 已重启微信并登录；3) 可执行 adb logcat -s WxLog 查看模块是否打印 "
-                                + "WCDB open hooks installed / query receiver registered。");
+                                + "2) 已重启微信并登录；3) 可先点击「连接诊断」或执行 adb logcat -s WxLog 查看模块日志。");
                         Toast.makeText(MainActivity.this, "等待微信进程响应超时", Toast.LENGTH_LONG).show();
+                    }
+                }
+            }, 20000L);
+        } catch (Throwable t) {
+            statusView.setText("发送请求失败: " + t);
+        }
+    }
+
+    private void onPingClicked() {
+        try {
+            final String id = UUID.randomUUID().toString();
+            pendingRequestId = id;
+            pendingIsPing = true;
+            Intent i = new Intent(Config.ACTION_PING);
+            i.setPackage(Config.WECHAT_PACKAGE);
+            i.putExtra("requestId", id);
+            i.putExtra("token", Config.TOKEN);
+            sendBroadcast(i);
+            statusView.setText("已发送诊断请求，等待微信进程响应…");
+            Toast.makeText(this, "已发送诊断请求…", Toast.LENGTH_SHORT).show();
+            scrollToBottom();
+            handler.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    if (id.equals(pendingRequestId) && pendingIsPing) {
+                        statusView.setText("诊断超时：微信进程未响应。请确认：1) 已在 LSPosed/Vector 中启用本模块并勾选微信；"
+                                + "2) 已强制停止并重启微信；3) 查看 adb logcat -s WxLog 中是否有 "
+                                + "Application.onCreate hook installed / query receiver registered。");
+                        Toast.makeText(MainActivity.this, "微信进程未响应诊断请求", Toast.LENGTH_LONG).show();
                     }
                 }
             }, 8000L);
         } catch (Throwable t) {
-            statusView.setText("发送请求失败: " + t);
+            statusView.setText("发送诊断请求失败: " + t);
         }
     }
 
@@ -634,6 +674,17 @@ public final class MainActivity extends Activity {
             String raw = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
             JSONObject obj = new JSONObject(raw);
             String pretty = obj.toString(2);
+            if ("pong".equals(obj.optString("type"))) {
+                statusView.setText("诊断成功：微信进程已响应模块。hookInstalled=" + obj.optBoolean("hookInstalled")
+                        + "，openHooked=" + obj.optInt("openHooked")
+                        + "，insertHooked=" + obj.optBoolean("insertHooked")
+                        + "，dbCount=" + obj.optInt("dbCount")
+                        + "，微信版本=" + obj.optString("wechatVersion"));
+                outputView.setText(pretty);
+                Toast.makeText(this, "模块连接正常", Toast.LENGTH_SHORT).show();
+                scrollToBottom();
+                return;
+            }
             if (obj.optBoolean("ok", false)) {
                 statusView.setText("查询成功，共 " + obj.optInt("count", 0) + " 条（已保存到 " + path + "）");
                 latestQueryResult = obj;

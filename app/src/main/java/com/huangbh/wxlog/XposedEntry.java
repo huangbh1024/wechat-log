@@ -1,6 +1,11 @@
 package com.huangbh.wxlog;
 
+import android.app.Application;
+import android.app.Instrumentation;
+import android.content.Context;
+
 import de.robv.android.xposed.IXposedHookLoadPackage;
+import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
@@ -26,6 +31,42 @@ public final class XposedEntry implements IXposedHookLoadPackage {
             WcdbHook.install(lpparam.classLoader);
         } catch (Throwable t) {
             safeLog("install failed: " + t);
+        }
+        // 通过框架类 Application.onCreate 可靠地拿到应用 Context 并注册查询广播接收器，
+        // 不依赖 AndroidAppHelper 或 WCDB 打开时机。
+        try {
+            XposedBridge.hookAllMethods(Application.class, "onCreate", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        Object app = param.thisObject;
+                        if (app instanceof Context) {
+                            ReceiverRegistrar.ensureRegisteredWith((Context) app);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            safeLog("Application.onCreate hook installed");
+        } catch (Throwable t) {
+            safeLog("hook Application.onCreate failed: " + t);
+        }
+        // 再兜一层：ActivityThread 无论子类是否调用 super.onCreate，都会走 Instrumentation.callApplicationOnCreate
+        try {
+            XposedBridge.hookAllMethods(Instrumentation.class, "callApplicationOnCreate", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        if (param.args != null && param.args.length > 0 && param.args[0] instanceof Context) {
+                            ReceiverRegistrar.ensureRegisteredWith((Context) param.args[0]);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            safeLog("Instrumentation.callApplicationOnCreate hook installed");
+        } catch (Throwable t) {
+            safeLog("hook callApplicationOnCreate failed: " + t);
         }
     }
 

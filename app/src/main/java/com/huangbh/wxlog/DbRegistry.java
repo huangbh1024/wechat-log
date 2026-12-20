@@ -52,6 +52,12 @@ final class DbRegistry {
         }
     }
 
+    static int size() {
+        synchronized (LOCK) {
+            return DBS.size();
+        }
+    }
+
     static String normalize(String path) {
         return path.replace('\\', '/');
     }

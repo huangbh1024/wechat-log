@@ -234,10 +234,12 @@ final class RevokeWatcher {
             }
             long ts = normalizeSeconds(snap.createTime);
 
-            Context ctx = null;
-            try {
-                ctx = AndroidAppHelper.currentApplication();
-            } catch (Throwable ignored) {
+            Context ctx = ReceiverRegistrar.getAppContext();
+            if (ctx == null) {
+                try {
+                    ctx = AndroidAppHelper.currentApplication();
+                } catch (Throwable ignored) {
+                }
             }
             if (ctx == null) {
                 return;
