@@ -693,7 +693,7 @@ public final class MainActivity extends Activity {
                 if (obj.has("candidates")) {
                     err += "\n候选: " + obj.optJSONArray("candidates");
                 }
-                statusView.setText("查询失败: " + err);
+                statusView.setText("查询失败: " + err + "（诊断信息见下方 JSON debug 字段）");
                 latestQueryResult = null;
             }
             outputView.setText(pretty);

@@ -73,10 +73,14 @@ final class QueryEngine {
         }
         boolean latest = (startMs == null && endMs == null);
 
-        DbCtx ctx = findMessageDb();
+        FindResult fr = findMessageDb();
+        DbCtx ctx = fr.ctx;
         if (ctx == null) {
-            return errorJson("未找到已打开的微信消息数据库。请确认：1) 微信已启动并登录；"
-                    + "2) LSPosed 中已启用本模块并勾选 com.tencent.mm；3) 启用后已重启微信。");
+            JSONObject resp = new JSONObject();
+            resp.put("ok", false);
+            resp.put("error", "未找到已打开的微信消息数据库（详细诊断见 debug 字段）。");
+            resp.put("debug", fr.debug);
+            return resp;
         }
 
         List<String> tables = listTables(ctx.db);
@@ -220,7 +224,17 @@ final class QueryEngine {
         }
     }
 
-    private static DbCtx findMessageDb() {
+    private static final class FindResult {
+        final DbCtx ctx;
+        final JSONObject debug;
+
+        FindResult(DbCtx ctx, JSONObject debug) {
+            this.ctx = ctx;
+            this.debug = debug;
+        }
+    }
+
+    private static FindResult findMessageDb() {
         List<Map.Entry<String, Object>> all = DbRegistry.snapshot();
         List<Map.Entry<String, Object>> preferred = new ArrayList<>();
         List<Map.Entry<String, Object>> others = new ArrayList<>();
@@ -228,14 +242,23 @@ final class QueryEngine {
             String p = e.getKey().toLowerCase(Locale.ROOT);
             if (looksLikeMessageDb(p)) {
                 preferred.add(e);
-            } else if (p.contains("com.tencent.mm") || p.contains("/micromsg/")) {
+            } else {
                 others.add(e);
             }
         }
         List<Map.Entry<String, Object>> order = new ArrayList<>(preferred);
         order.addAll(others);
-        if (order.isEmpty()) {
-            order.addAll(all);
+
+        JSONObject debug = new JSONObject();
+        JSONArray dbDebug = new JSONArray();
+        try {
+            debug.put("wcdbClassFound", WcdbHook.isWcdbClassFound());
+            debug.put("openHooked", WcdbHook.getOpenHookedCount());
+            debug.put("stdOpenHooked", WcdbHook.getStdOpenHookedCount());
+            debug.put("insertHooked", WcdbHook.isInsertHooked());
+            debug.put("lastHookError", WcdbHook.getLastError());
+            debug.put("dbCount", all.size());
+        } catch (Throwable ignored) {
         }
 
         DbCtx best = null;
@@ -243,26 +266,51 @@ final class QueryEngine {
         for (Map.Entry<String, Object> e : order) {
             Object db = e.getValue();
             String path = e.getKey();
+            JSONObject d = new JSONObject();
             try {
-                String table = findMessageTable(db);
+                d.put("path", path);
+                List<String> tables = listTables(db);
+                d.put("tableCount", tables.size());
+                JSONArray sample = new JSONArray();
+                for (int i = 0; i < tables.size() && i < 12; i++) {
+                    sample.put(tables.get(i));
+                }
+                d.put("tables", sample);
+                String table = findMessageTable(db, tables);
                 if (table == null) {
+                    d.put("messageTable", JSONObject.NULL);
+                    dbDebug.put(d);
                     continue;
                 }
+                d.put("messageTable", table);
                 Map<String, String> cm = resolveCols(columns(db, table));
+                d.put("columns", new JSONArray(cm.values()));
                 if (!hasRequiredCols(cm)) {
+                    d.put("reason", "missing required columns");
+                    dbDebug.put(d);
                     continue;
                 }
                 long max = maxCreateTime(db, table, cm.get("createTime"));
+                d.put("maxCreateTime", max);
                 if (best == null || max > bestMax) {
                     best = new DbCtx(db, path, table, cm);
                     bestMax = max;
                 }
             } catch (Throwable t) {
+                try {
+                    d.put("error", t.getClass().getSimpleName() + ": " + t.getMessage());
+                } catch (Throwable ignored) {
+                }
                 // 数据库可能已关闭（如切换账号），移除引用，下次 open 时会重新捕获
                 DbRegistry.drop(path, db);
             }
+            dbDebug.put(d);
         }
-        return best;
+        try {
+            debug.put("dbs", dbDebug);
+        } catch (Throwable ignored) {
+        }
+        return new FindResult(best, debug);
     }
 
     private static boolean looksLikeMessageDb(String lowerPath) {
@@ -273,9 +321,10 @@ final class QueryEngine {
                 || lowerPath.contains("/msg/");
     }
 
-    private static String findMessageTable(Object db) throws Exception {
-        List<String> tables = listTables(db);
+    private static String findMessageTable(Object db, List<String> tables) throws Exception {
         String fallback = null;
+        String named = null;
+        // 第一轮：按常见表名找
         for (String t : tables) {
             String l = t.toLowerCase(Locale.ROOT);
             if (l.contains("fts")) {
@@ -296,7 +345,24 @@ final class QueryEngine {
                 fallback = t;
             }
         }
-        return fallback;
+        if (fallback != null) {
+            return fallback;
+        }
+        // 第二轮：表名变了也按列集合扫描所有普通表（排除 sqlite_/fts/系统表）
+        for (String t : tables) {
+            String l = t.toLowerCase(Locale.ROOT);
+            if (l.startsWith("sqlite_") || l.contains("fts") || l.equals("android_metadata")) {
+                continue;
+            }
+            try {
+                if (hasRequiredCols(resolveCols(columns(db, t)))) {
+                    named = t;
+                    break;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return named;
     }
 
     private static List<String> listTables(Object db) throws Exception {
@@ -320,6 +386,16 @@ final class QueryEngine {
                 String n = c.getString("name");
                 if (n != null) {
                     out.add(n);
+                }
+            }
+        }
+        if (out.isEmpty()) {
+            // 某些 WCDB/SQLite 实现对 PRAGMA rawQuery 支持不好，退回 SELECT * LIMIT 0 取列名
+            try (RefCursor c = RefCursor.query(db, "SELECT * FROM " + q(table) + " LIMIT 0", null)) {
+                for (String n : c.getColumnNames()) {
+                    if (n != null) {
+                        out.add(n);
+                    }
                 }
             }
         }
