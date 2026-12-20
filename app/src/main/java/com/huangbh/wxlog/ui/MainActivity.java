@@ -75,6 +75,7 @@ public final class MainActivity extends Activity {
     private TextView statusView;
     private TextView outputView;
     private ImageView imageView;
+    private ScrollView mainScroll;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private String pendingRequestId;
@@ -164,11 +165,12 @@ public final class MainActivity extends Activity {
 
     private View buildRoot() {
         int pad = dp(16);
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(0xFFF7F7F7);
-        root.setPadding(pad, pad, pad, pad);
-        root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+        // 整个页面放进一个 ScrollView，避免表单控件过多把状态栏/结果区域挤出屏幕
+        ScrollView outer = new ScrollView(this);
+        outer.setFillViewport(true);
+        outer.setBackgroundColor(0xFFF7F7F7);
+        outer.setPadding(pad, pad, pad, pad);
+        outer.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
             @Override
             public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
                 int top = insets.getSystemWindowInsetTop();
@@ -177,13 +179,23 @@ public final class MainActivity extends Activity {
                 return insets;
             }
         });
+        mainScroll = outer;
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        outer.addView(root, new ScrollView.LayoutParams(
+                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
 
         root.addView(label("目标（备注名 / 昵称 / 微信号 / 群名称）"));
         targetInput = input("例如：文件传输助手、张三 或 群名称");
         root.addView(targetInput);
 
-        root.addView(label("开始时间（可选，留空表示不限）"));
+        root.addView(label("开始时间（默认当天，可修改；留空表示不限）"));
         startInput = input("yyyy-MM-dd 或 yyyy-MM-dd HH:mm");
+        try {
+            startInput.setText(LocalDate.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd")));
+        } catch (Throwable ignored) {
+        }
         root.addView(startInput);
 
         root.addView(label("结束时间（可选，留空表示至今）"));
@@ -340,16 +352,11 @@ public final class MainActivity extends Activity {
         statusView.setPadding(0, dp(8), 0, dp(8));
         root.addView(statusView);
 
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(true);
-        LinearLayout scrollContent = new LinearLayout(this);
-        scrollContent.setOrientation(LinearLayout.VERTICAL);
-
         outputView = new TextView(this);
         outputView.setTypeface(Typeface.MONOSPACE);
         outputView.setTextSize(11);
         outputView.setTextIsSelectable(true);
-        scrollContent.addView(outputView);
+        root.addView(outputView);
 
         imageView = new ImageView(this);
         imageView.setAdjustViewBounds(true);
@@ -357,14 +364,23 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams imgLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         imgLp.topMargin = dp(12);
-        scrollContent.addView(imageView, imgLp);
+        root.addView(imageView, imgLp);
 
-        scroll.addView(scrollContent);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
-        root.addView(scroll, lp);
+        return outer;
+    }
 
-        return root;
+    private void scrollToBottom() {
+        try {
+            if (mainScroll != null) {
+                mainScroll.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        mainScroll.fullScroll(View.FOCUS_DOWN);
+                    }
+                });
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private TextView label(String text) {
@@ -505,6 +521,7 @@ public final class MainActivity extends Activity {
             outputView.setText(resp.toString(2));
             statusView.setText("已留痕撤回消息共 " + arr.length() + " 条");
             refreshRevokedStatus();
+            scrollToBottom();
         } catch (Throwable t) {
             statusView.setText("读取留痕失败: " + t);
         }
@@ -529,6 +546,7 @@ public final class MainActivity extends Activity {
         String target = targetInput.getText().toString().trim();
         if (target.isEmpty()) {
             statusView.setText("请先填写目标（备注名/昵称/微信号/群名称）。");
+            Toast.makeText(this, "请先填写目标", Toast.LENGTH_SHORT).show();
             return;
         }
         long startMs;
@@ -592,12 +610,16 @@ public final class MainActivity extends Activity {
             sendBroadcast(i);
 
             statusView.setText("已发送查询请求，等待微信进程响应…");
+            Toast.makeText(this, "已发送查询请求，等待微信响应…", Toast.LENGTH_SHORT).show();
+            scrollToBottom();
             handler.postDelayed(new Runnable() {
                 @Override
                 public void run() {
                     if (id.equals(pendingRequestId)) {
                         statusView.setText("等待超时。请确认：1) 已在 LSPosed/Vector 中启用本模块并勾选微信；"
-                                + "2) 已重启微信并登录；3) 微信版本未被系统限制后台广播。");
+                                + "2) 已重启微信并登录；3) 可执行 adb logcat -s WxLog 查看模块是否打印 "
+                                + "WCDB open hooks installed / query receiver registered。");
+                        Toast.makeText(MainActivity.this, "等待微信进程响应超时", Toast.LENGTH_LONG).show();
                     }
                 }
             }, 8000L);
@@ -624,8 +646,10 @@ public final class MainActivity extends Activity {
                 latestQueryResult = null;
             }
             outputView.setText(pretty);
+            scrollToBottom();
         } catch (Throwable t) {
             statusView.setText("读取结果失败: " + t);
+            Toast.makeText(this, "读取结果失败", Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -721,6 +745,7 @@ public final class MainActivity extends Activity {
         }
         statusView.setText("AI 总结完成，图片已保存到 " + where);
         Toast.makeText(this, "总结图片已生成", Toast.LENGTH_SHORT).show();
+        scrollToBottom();
     }
 
     private static Long parseTime(String raw, boolean isEnd) {
