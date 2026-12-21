@@ -88,7 +88,7 @@ echo "sdk.dir=/path/to/android-sdk" > local.properties
    - **目标**：联系人备注名 / 昵称 / 微信号 / 群名称（也支持直接填 `wxid_xxx`、`xxx@chatroom`、`filehelper`）
    - **开始 / 结束时间**：可选，格式 `yyyy-MM-dd` 或 `yyyy-MM-dd HH:mm`；两项都留空 = 获取最近 N 条
    - **条数上限**：1–1000
-6. 点击「查询聊天记录」，结果 JSON 会显示在界面上，并保存到 APP 私有目录 `files/results/<requestId>.json`。
+6. 点击「查询聊天记录」，结果会显示在界面下方固定高度的结果卡片里（一行一条消息，超高只在卡片内滚动，不会把整页撑长），同时保存到 APP 私有目录 `files/results/<requestId>.json`。卡片右上角可以切换「原始 JSON / 简洁列表」，「↑ 顶部」按钮一键回到页面顶部。
 
 > 若提示等待超时：先点击 APP 内的「连接诊断（检查模块是否生效）」按钮，微信进程会回传 `pong` 状态（hookInstalled / openHooked / coreHooked / compatHooked / insertHooked / dbCount / 微信版本）。
 > 再确认模块作用域包含微信并已强制停止、重启微信；也可用 `adb logcat -s WxLog` 查看模块日志（`Application.onCreate hook installed` / `WCDB open hooks installed` / `query receiver registered`）。
