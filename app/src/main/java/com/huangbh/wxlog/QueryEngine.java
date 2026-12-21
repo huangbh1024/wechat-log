@@ -267,6 +267,10 @@ final class QueryEngine {
             debug.put("compatWrapFired", WcdbHook.getCompatWrapFired());
             debug.put("compatCallFired", WcdbHook.getCompatCallFired());
             debug.put("compatInsertFired", WcdbHook.getCompatInsertFired());
+            debug.put("appOnCreateFired", WcdbHook.getAppOnCreateFired());
+            debug.put("launcherCreateFired", WcdbHook.getLauncherCreateFired());
+            debug.put("handleCallFired", WcdbHook.getHandleCallFired());
+            debug.put("ormCallFired", WcdbHook.getOrmCallFired());
             debug.put("insertHooked", WcdbHook.isInsertHooked());
             debug.put("lastHookError", WcdbHook.getLastError());
             debug.put("dbCount", all.size());

@@ -53,6 +53,10 @@ final class WcdbHook {
     private static final AtomicInteger compatWrapFired = new AtomicInteger();
     private static final AtomicInteger compatCallFired = new AtomicInteger();
     private static final AtomicInteger compatInsertFired = new AtomicInteger();
+    private static final AtomicInteger appOnCreateFired = new AtomicInteger();
+    private static final AtomicInteger launcherCreateFired = new AtomicInteger();
+    private static final AtomicInteger handleCallFired = new AtomicInteger();
+    private static final AtomicInteger ormCallFired = new AtomicInteger();
 
     private static final Set<Object> SEEN_DBS =
             Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>());
@@ -278,6 +282,64 @@ final class WcdbHook {
             }
         }
 
+        // 再补一层：微信 8.0.79 的 message 存储（com.tencent.mm.storage.f9）用 WCDB 的
+        // Handle / HandleORMOperation（winq / chaincall）访问数据库，Handle 上能取回 Database。
+        try {
+            Class<?> handleClass = XposedHelpers.findClass("com.tencent.wcdb.core.Handle", loader);
+            final Class<?> compatRef = compatClass;
+            final XC_MethodHook handleHook = new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    handleCallFired.incrementAndGet();
+                    tryCaptureFromHandle(param.thisObject, compatRef);
+                }
+            };
+            for (String m : new String[]{"preparedWithMainStatement", "prepareNewStatement",
+                    "getOrCreatePreparedStatement", "executeSQL", "getChanges", "getTotalChanges"}) {
+                try {
+                    XposedBridge.hookAllMethods(handleClass, m, handleHook);
+                } catch (Throwable t) {
+                    safeWarn("hook Handle " + m + " failed: " + t);
+                }
+            }
+        } catch (Throwable t) {
+            safeWarn("Handle probes failed: " + t);
+        }
+
+        try {
+            Class<?> ormClass = XposedHelpers.findClass("com.tencent.wcdb.core.HandleORMOperation", loader);
+            final Class<?> compatRef = compatClass;
+            final XC_MethodHook ormHook = new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    ormCallFired.incrementAndGet();
+                    tryCaptureFromHandle(param.thisObject, compatRef);
+                }
+            };
+            for (String m : new String[]{"getTable", "prepareSelect", "createTable", "tableExist"}) {
+                try {
+                    XposedBridge.hookAllMethods(ormClass, m, ormHook);
+                } catch (Throwable t) {
+                    safeWarn("hook HandleORMOperation " + m + " failed: " + t);
+                }
+            }
+        } catch (Throwable t) {
+            safeWarn("HandleORMOperation probes failed: " + t);
+        }
+
+        // 探针：验证本环境里「应用自身的类」上的 hook 是否会被调用
+        try {
+            Class<?> launcher = XposedHelpers.findClass("com.tencent.mm.ui.LauncherUI", loader);
+            XposedBridge.hookAllMethods(launcher, "onCreate", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    launcherCreateFired.incrementAndGet();
+                }
+            });
+        } catch (Throwable t) {
+            safeWarn("LauncherUI probe failed: " + t);
+        }
+
         coreHookedCount = coreHooked;
         compatHookedCount = compatHooked;
         if (coreHooked > 0 || compatHooked > 0) {
@@ -329,6 +391,29 @@ final class WcdbHook {
         } catch (Throwable t) {
             safeWarn("tryCaptureCore failed: " + t);
         }
+    }
+
+    private static void tryCaptureFromHandle(Object obj, Class<?> compatClass) {
+        try {
+            if (obj == null) {
+                return;
+            }
+            Object db = obj;
+            try {
+                Object got = XposedHelpers.callMethod(obj, "getDatabase");
+                if (got != null) {
+                    db = got;
+                }
+            } catch (Throwable ignored) {
+            }
+            tryCaptureCore(db, compatClass);
+        } catch (Throwable t) {
+            safeWarn("tryCaptureFromHandle failed: " + t);
+        }
+    }
+
+    static void markAppOnCreate() {
+        appOnCreateFired.incrementAndGet();
     }
 
     private static void dispatchMessageInsert(Object[] args) {
@@ -443,6 +528,22 @@ final class WcdbHook {
 
     static int getCompatInsertFired() {
         return compatInsertFired.get();
+    }
+
+    static int getAppOnCreateFired() {
+        return appOnCreateFired.get();
+    }
+
+    static int getLauncherCreateFired() {
+        return launcherCreateFired.get();
+    }
+
+    static int getHandleCallFired() {
+        return handleCallFired.get();
+    }
+
+    static int getOrmCallFired() {
+        return ormCallFired.get();
     }
 
     static int getStdOpenHookedCount() {

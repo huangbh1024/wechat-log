@@ -48,6 +48,7 @@ public final class XposedEntry implements IXposedHookLoadPackage {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     try {
+                        WcdbHook.markAppOnCreate();
                         Object app = param.thisObject;
                         if (app instanceof Context) {
                             ReceiverRegistrar.ensureRegisteredWith((Context) app);

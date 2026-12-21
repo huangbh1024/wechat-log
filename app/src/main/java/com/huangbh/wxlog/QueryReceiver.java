@@ -105,6 +105,10 @@ final class QueryReceiver extends BroadcastReceiver {
         o.put("compatWrapFired", WcdbHook.getCompatWrapFired());
         o.put("compatCallFired", WcdbHook.getCompatCallFired());
         o.put("compatInsertFired", WcdbHook.getCompatInsertFired());
+        o.put("appOnCreateFired", WcdbHook.getAppOnCreateFired());
+        o.put("launcherCreateFired", WcdbHook.getLauncherCreateFired());
+        o.put("handleCallFired", WcdbHook.getHandleCallFired());
+        o.put("ormCallFired", WcdbHook.getOrmCallFired());
         o.put("insertHooked", WcdbHook.isInsertHooked());
         o.put("lastHookError", WcdbHook.getLastError());
         o.put("dbCount", DbRegistry.size());
