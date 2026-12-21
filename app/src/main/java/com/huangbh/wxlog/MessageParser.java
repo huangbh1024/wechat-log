@@ -18,11 +18,11 @@ public final class MessageParser {
     private static final DateTimeFormatter TIME_FMT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.systemDefault());
 
-    public static String formatTime(long epochSeconds) {
+    public static String formatTime(long epochMillis) {
         try {
-            return TIME_FMT.format(Instant.ofEpochSecond(epochSeconds));
+            return TIME_FMT.format(Instant.ofEpochMilli(epochMillis));
         } catch (Throwable t) {
-            return String.valueOf(epochSeconds);
+            return String.valueOf(epochMillis);
         }
     }
 
@@ -43,12 +43,28 @@ public final class MessageParser {
             case 10000: return "系统消息";
             case 10002: return "系统消息";
             case 10003: return "系统消息";
-            default: return "其他(" + type + ")";
+            // 微信 8.x 的「打包 type」：低 16 位是经典类型，高位是子类型
+            case 1090519089: return "文件";
+            case 436207665: return "红包";
+            case 419430449: return "转账";
+            case 1040187441: return "音乐";
+            default: {
+                int base = type & 0xFFFF;
+                if (base != 0 && base != type) {
+                    return typeName(base);
+                }
+                return "其他(" + type + ")";
+            }
         }
     }
 
     public static String render(int type, String content) {
         try {
+            int base = type & 0xFFFF;
+            if (base != 0 && base != type) {
+                // 微信 8.x 的打包 type（如 1090519089 = 0x41000031）按低 16 位的经典类型渲染
+                return render(base, content);
+            }
             switch (type) {
                 case 1:
                     return truncate(content == null ? "" : content, 4000);

@@ -111,11 +111,11 @@ final class QueryEngine {
         if (!latest) {
             if (startMs != null) {
                 where.append(" AND ").append(q(ctx.c("createTime"))).append(" >= ?");
-                args.add(String.valueOf(startMs / 1000L));
+                args.add(String.valueOf(ctx.ctInMs ? startMs : startMs / 1000L));
             }
             if (endMs != null) {
                 where.append(" AND ").append(q(ctx.c("createTime"))).append(" <= ?");
-                args.add(String.valueOf(endMs / 1000L));
+                args.add(String.valueOf(ctx.ctInMs ? endMs : endMs / 1000L));
             }
         }
 
@@ -148,6 +148,10 @@ final class QueryEngine {
                 r.type = c.getInt("type");
                 r.isSend = c.getInt("isSend");
                 r.createTime = c.getLong("createTime");
+                if (r.createTime > 0 && r.createTime < 100000000000L) {
+                    // 老版本 createTime 是秒，8.x 是毫秒；统一成毫秒
+                    r.createTime *= 1000L;
+                }
                 r.content = c.getString("content");
                 if (ctx.c("imgPath") != null) {
                     r.imgPath = c.getString("imgPath");
@@ -199,12 +203,14 @@ final class QueryEngine {
         final String table;
         final Map<String, String> col;
         final String selectList;
+        final boolean ctInMs;
 
-        DbCtx(Object db, String path, String table, Map<String, String> col) {
+        DbCtx(Object db, String path, String table, Map<String, String> col, long maxCreateTime) {
             this.db = db;
             this.path = path;
             this.table = table;
             this.col = col;
+            this.ctInMs = maxCreateTime > 100000000000L;
             StringBuilder sb = new StringBuilder();
             for (String k : new String[]{"msgId", "msgSvrId", "type", "isSend", "createTime", "talker", "content", "imgPath"}) {
                 String actual = col.get(k);
@@ -253,8 +259,25 @@ final class QueryEngine {
         JSONArray dbDebug = new JSONArray();
         try {
             debug.put("wcdbClassFound", WcdbHook.isWcdbClassFound());
+            debug.put("wcdbCoreClassFound", WcdbHook.isWcdbCoreClassFound());
             debug.put("openHooked", WcdbHook.getOpenHookedCount());
+            debug.put("coreHooked", WcdbHook.getCoreHookedCount());
+            debug.put("compatHooked", WcdbHook.getCompatHookedCount());
             debug.put("stdOpenHooked", WcdbHook.getStdOpenHookedCount());
+            debug.put("oldOpenFired", WcdbHook.getOldOpenFired());
+            debug.put("oldInsertFired", WcdbHook.getOldInsertFired());
+            debug.put("oldCallFired", WcdbHook.getOldCallFired());
+            debug.put("coreCtorFired", WcdbHook.getCoreCtorFired());
+            debug.put("coreGetHandleFired", WcdbHook.getCoreGetHandleFired());
+            debug.put("compatCtorFired", WcdbHook.getCompatCtorFired());
+            debug.put("compatWrapFired", WcdbHook.getCompatWrapFired());
+            debug.put("compatCallFired", WcdbHook.getCompatCallFired());
+            debug.put("compatInsertFired", WcdbHook.getCompatInsertFired());
+            debug.put("appOnCreateFired", WcdbHook.getAppOnCreateFired());
+            debug.put("launcherCreateFired", WcdbHook.getLauncherCreateFired());
+            debug.put("handleCallFired", WcdbHook.getHandleCallFired());
+            debug.put("ormCallFired", WcdbHook.getOrmCallFired());
+            debug.put("loaderNames", WcdbHook.getLoaderNames());
             debug.put("insertHooked", WcdbHook.isInsertHooked());
             debug.put("lastHookError", WcdbHook.getLastError());
             debug.put("dbCount", all.size());
@@ -293,7 +316,7 @@ final class QueryEngine {
                 long max = maxCreateTime(db, table, cm.get("createTime"));
                 d.put("maxCreateTime", max);
                 if (best == null || max > bestMax) {
-                    best = new DbCtx(db, path, table, cm);
+                    best = new DbCtx(db, path, table, cm, max);
                     bestMax = max;
                 }
             } catch (Throwable t) {

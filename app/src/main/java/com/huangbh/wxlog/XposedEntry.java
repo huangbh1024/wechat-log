@@ -12,8 +12,9 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 /**
  * LSPosed / Xposed 入口。
  *
- * 稳定性设计：整个模块只 hook 微信进程里一个"非混淆"的框架层类
- * com.tencent.wcdb.database.SQLiteDatabase 的静态 open* 方法，
+ * 稳定性设计：整个模块只 hook 微信进程里"非混淆"的 WCDB 公开类
+ * （旧版 com.tencent.wcdb.database.SQLiteDatabase 的静态 open* 方法，
+ * 以及新版 com.tencent.wcdb.core.Database / com.tencent.wcdb.compat.SQLiteDatabase），
  * 且只在方法返回后观察结果（不修改参数、不修改返回值）。
  * 不 hook 任何 com.tencent.mm.* 业务类，不 hook 应用生命周期。
  */
@@ -47,8 +48,14 @@ public final class XposedEntry implements IXposedHookLoadPackage {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     try {
+                        WcdbHook.markAppOnCreate();
                         Object app = param.thisObject;
                         if (app instanceof Context) {
+                            // 微信用 Tinker 补丁 dex，应用自己实际的 ClassLoader 是
+                            // Context.getClassLoader()（LoadedApk 中被 Tinker 替换过），
+                            // 和 handleLoadPackage 拿到的 lpparam.classLoader 不是同一个，
+                            // 必须用它再装一次 hook 才能命中运行时的那些类。
+                            WcdbHook.install(((Context) app).getClassLoader());
                             ReceiverRegistrar.ensureRegisteredWith((Context) app);
                         }
                     } catch (Throwable ignored) {
@@ -66,6 +73,7 @@ public final class XposedEntry implements IXposedHookLoadPackage {
                 protected void afterHookedMethod(MethodHookParam param) {
                     try {
                         if (param.args != null && param.args.length > 0 && param.args[0] instanceof Context) {
+                            WcdbHook.install(((Context) param.args[0]).getClassLoader());
                             ReceiverRegistrar.ensureRegisteredWith((Context) param.args[0]);
                         }
                     } catch (Throwable ignored) {

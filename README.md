@@ -7,8 +7,13 @@
 在微信进程内通过 LSPosed 注入一个极小的只读模块：
 
 - 不抓密钥、不离线解密数据库；
-- 只 hook 腾讯 WCDB 的非混淆类 `com.tencent.wcdb.database.SQLiteDatabase` 的 `open*` 静态方法，
-  在 after hook 里拿到**微信自己已经打开、已经解密好的数据库对象**；
+- 只 hook 腾讯 WCDB 的非混淆类：旧版 `com.tencent.wcdb.database.SQLiteDatabase` 的 `open*` 静态方法，
+  以及新版（WCDB 2.x）`com.tencent.wcdb.core.Database` 构造 / `com.tencent.wcdb.compat.SQLiteDatabase`
+  （`wrap`、构造、`insertWithOnConflict`），在 after hook 里拿到**微信自己已经打开、已经解密好的数据库对象**；
+  微信 8.0.79 的 `EnMicroMsg.db` 走的是新版 core/compat API，只 hook 旧版 `open*` 拿不到消息库；
+  另外 8.x 用 Tinker 补丁 dex 加载业务类，`handleLoadPackage` 拿到的 `lpparam.classLoader` 和运行时真正
+  加载 WCDB 类的 `TinkerClassLoader`（`Context.getClassLoader()`）不是同一个，所以要在 `Application.onCreate`
+  时再用应用自己的 ClassLoader 装一次 hook（见 `WcdbHook.install` / `pong.loaderNames`）；
 - 收到模块 APP 发来的查询广播后，用 `rawQuery` 只读查询 `message` 表；
 - 支持按「某个人 / 某个群 + 当前最近 N 条 / 某个时间段」查询，返回 JSON；
 - APP 侧可调用 Claude（`claude-opus-5-5`）对最近一次查询结果做结构化总结，并在本地用 Canvas 渲染成一张 1080px 宽的总结卡片 PNG（写入相册 `Pictures/WxLog/`）；
@@ -19,7 +24,7 @@
 
 | 设计点 | 做法 |
 |---|---|
-| 只 hook 非混淆类 | 仅 hook `com.tencent.wcdb.database.SQLiteDatabase`，不 hook 任何 `com.tencent.mm.*` 业务类，不 hook 应用生命周期 |
+| 只 hook 非混淆类 | 仅 hook WCDB 公开类（`com.tencent.wcdb.database.SQLiteDatabase` / `com.tencent.wcdb.core.Database` / `com.tencent.wcdb.compat.SQLiteDatabase`），不 hook 任何 `com.tencent.mm.*` 业务类，不 hook 应用生命周期 |
 | 零侵入 | 只在方法返回后观察结果，不改参数、不改返回值，所有异常吞掉 |
 | 只读 | 只执行内部拼接的 `SELECT` / `PRAGMA`，用户输入全部参数绑定，表名/列名来自 `sqlite_master`/`PRAGMA` 探测并做转义 |
 | 无轮询、无常驻线程 | 只有收到查询广播时才启动一次单线程任务；无后台循环 |
@@ -37,7 +42,7 @@ app/src/main/
 └── java/com/huangbh/wxlog/
     ├── Config.java                     常量（包名、Action、token、限额）
     ├── XposedEntry.java                IXposedHookLoadPackage 入口
-    ├── WcdbHook.java                   仅 hook WCDB SQLiteDatabase.open*
+    ├── WcdbHook.java                   仅 hook WCDB 公开类（旧版 open* / 新版 core+compat Database）
     ├── DbRegistry.java                 缓存已打开的 SQLiteDatabase 实例
     ├── ReceiverRegistrar.java          在微信进程动态注册查询广播接收器
     ├── QueryReceiver.java              查询广播接收器（单线程执行）
@@ -85,7 +90,7 @@ echo "sdk.dir=/path/to/android-sdk" > local.properties
    - **条数上限**：1–1000
 6. 点击「查询聊天记录」，结果 JSON 会显示在界面上，并保存到 APP 私有目录 `files/results/<requestId>.json`。
 
-> 若提示等待超时：先点击 APP 内的「连接诊断（检查模块是否生效）」按钮，微信进程会回传 `pong` 状态（hookInstalled / openHooked / insertHooked / dbCount / 微信版本）。
+> 若提示等待超时：先点击 APP 内的「连接诊断（检查模块是否生效）」按钮，微信进程会回传 `pong` 状态（hookInstalled / openHooked / coreHooked / compatHooked / insertHooked / dbCount / 微信版本）。
 > 再确认模块作用域包含微信并已强制停止、重启微信；也可用 `adb logcat -s WxLog` 查看模块日志（`Application.onCreate hook installed` / `WCDB open hooks installed` / `query receiver registered`）。
 
 ## 6. AI 分析与生成总结图片
@@ -241,7 +246,7 @@ extras:
     {
       "msgId": 123456,
       "msgSvrId": 987654321,
-      "ts": 1766016000,
+      "ts": 1766016000000,
       "time": "2025-12-18 10:00:00",
       "type": 1,
       "typeName": "文本",
@@ -266,6 +271,6 @@ extras:
 - 查询历史区间依赖 `createTime` / `talker` 索引；超大数据库的大范围查询会较慢，建议分时间段 + `limit/offset`。
 - `Config.TOKEN` 是骨架级固定令牌；Android 14+ 另有调用包校验（仅模块包和 shell），低版本上仅靠 token。
   **正式使用前请改成自己的随机值，并保持模块本地自用、不公开分发。**
-- 微信升级版本后若 WCDB 类名或表结构变化，需要重新验证；先看 `adb logcat -s WxLog` 是否打印了 `WCDB open hooks installed`。
+- 微信升级版本后若 WCDB 类名或表结构变化，需要重新验证；先看连接诊断 `pong` 里 `coreHooked` / `compatHooked` 是否大于 0，`loaderNames` 是否包含 Tinker 的 ClassLoader，以及 `dbPaths` 是否包含 `EnMicroMsg.db`。
 - 本模块属于非官方 hook 手段，违反微信用户协议，存在账号风控与合规风险，请自行评估并在小号上先行验证。
 - AI 总结与图片渲染功能未在真机验证；Anthropic Java SDK 依赖 OkHttp/Jackson，已在 Android 编译链路下打包通过，如运行期出现 SDK 兼容问题可在 `AiSummaryEngine` 中替换为直接 HTTP 调用。
