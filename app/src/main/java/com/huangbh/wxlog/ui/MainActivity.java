@@ -17,6 +17,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
@@ -176,8 +177,21 @@ public final class MainActivity extends Activity {
 
     private View buildRoot() {
         int pad = dp(16);
-        // 整个页面放进一个 ScrollView，避免表单控件过多把状态栏/结果区域挤出屏幕
-        ScrollView outer = new ScrollView(this);
+        // 整个页面放进一个 ScrollView，避免表单控件过多把状态栏/结果区域挤出屏幕。
+        // 手指落在结果卡片里时外层不拦截事件，否则内层 ScrollView 永远收不到滑动，卡片就滑不动。
+        ScrollView outer = new ScrollView(this) {
+            @Override
+            public boolean onInterceptTouchEvent(MotionEvent ev) {
+                try {
+                    if (resultScroll != null && ev != null
+                            && isPointInside(resultScroll, ev.getRawX(), ev.getRawY())) {
+                        return false;
+                    }
+                } catch (Throwable ignored) {
+                }
+                return super.onInterceptTouchEvent(ev);
+            }
+        };
         outer.setFillViewport(true);
         outer.setBackgroundColor(0xFFF7F7F7);
         outer.setPadding(pad, pad, pad, pad);
@@ -591,6 +605,16 @@ public final class MainActivity extends Activity {
 
     private int dp(int v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private static boolean isPointInside(View v, float rawX, float rawY) {
+        if (v == null) {
+            return false;
+        }
+        int[] loc = new int[2];
+        v.getLocationOnScreen(loc);
+        return rawX >= loc[0] && rawX < loc[0] + v.getWidth()
+                && rawY >= loc[1] && rawY < loc[1] + v.getHeight();
     }
 
     private AiConfig readAiConfigFromUi() {
