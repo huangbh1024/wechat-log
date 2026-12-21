@@ -111,11 +111,11 @@ final class QueryEngine {
         if (!latest) {
             if (startMs != null) {
                 where.append(" AND ").append(q(ctx.c("createTime"))).append(" >= ?");
-                args.add(String.valueOf(startMs / 1000L));
+                args.add(String.valueOf(ctx.ctInMs ? startMs : startMs / 1000L));
             }
             if (endMs != null) {
                 where.append(" AND ").append(q(ctx.c("createTime"))).append(" <= ?");
-                args.add(String.valueOf(endMs / 1000L));
+                args.add(String.valueOf(ctx.ctInMs ? endMs : endMs / 1000L));
             }
         }
 
@@ -148,6 +148,10 @@ final class QueryEngine {
                 r.type = c.getInt("type");
                 r.isSend = c.getInt("isSend");
                 r.createTime = c.getLong("createTime");
+                if (r.createTime > 0 && r.createTime < 100000000000L) {
+                    // 老版本 createTime 是秒，8.x 是毫秒；统一成毫秒
+                    r.createTime *= 1000L;
+                }
                 r.content = c.getString("content");
                 if (ctx.c("imgPath") != null) {
                     r.imgPath = c.getString("imgPath");
@@ -199,12 +203,14 @@ final class QueryEngine {
         final String table;
         final Map<String, String> col;
         final String selectList;
+        final boolean ctInMs;
 
-        DbCtx(Object db, String path, String table, Map<String, String> col) {
+        DbCtx(Object db, String path, String table, Map<String, String> col, long maxCreateTime) {
             this.db = db;
             this.path = path;
             this.table = table;
             this.col = col;
+            this.ctInMs = maxCreateTime > 100000000000L;
             StringBuilder sb = new StringBuilder();
             for (String k : new String[]{"msgId", "msgSvrId", "type", "isSend", "createTime", "talker", "content", "imgPath"}) {
                 String actual = col.get(k);
@@ -310,7 +316,7 @@ final class QueryEngine {
                 long max = maxCreateTime(db, table, cm.get("createTime"));
                 d.put("maxCreateTime", max);
                 if (best == null || max > bestMax) {
-                    best = new DbCtx(db, path, table, cm);
+                    best = new DbCtx(db, path, table, cm, max);
                     bestMax = max;
                 }
             } catch (Throwable t) {
