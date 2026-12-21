@@ -9,13 +9,16 @@ import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
+import android.graphics.drawable.GradientDrawable;
 import android.graphics.Typeface;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
+import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.CheckBox;
@@ -76,6 +79,13 @@ public final class MainActivity extends Activity {
     private TextView outputView;
     private ImageView imageView;
     private ScrollView mainScroll;
+    private ScrollView resultScroll;
+    private TextView resultTitleView;
+    private Button rawToggleButton;
+    /** 最近一次成功查询的结果，用于在「简洁列表 / 原始 JSON」之间切换 */
+    private JSONObject lastQueryJson;
+    private String lastResultPretty;
+    private boolean showRawJson = false;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private String pendingRequestId;
@@ -363,11 +373,68 @@ public final class MainActivity extends Activity {
         statusView.setPadding(0, dp(8), 0, dp(8));
         root.addView(statusView);
 
+        // 结果区：固定高度、独立滚动的卡片。
+        // 以前结果直接铺在整页 ScrollView 里，消息一多页面就有几千行，想滑回上面的输入框要滑很久。
+        LinearLayout resultHeader = new LinearLayout(this);
+        resultHeader.setOrientation(LinearLayout.HORIZONTAL);
+        resultHeader.setGravity(Gravity.CENTER_VERTICAL);
+        resultHeader.setPadding(0, dp(10), 0, 0);
+
+        resultTitleView = new TextView(this);
+        resultTitleView.setText("查询结果");
+        resultTitleView.setTextSize(13);
+        resultTitleView.setTextColor(0xFF333333);
+        resultHeader.addView(resultTitleView, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        rawToggleButton = new Button(this);
+        rawToggleButton.setText("原始 JSON");
+        rawToggleButton.setTextSize(12);
+        rawToggleButton.setVisibility(View.GONE);
+        rawToggleButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showRawJson = !showRawJson;
+                renderResultText();
+            }
+        });
+        resultHeader.addView(rawToggleButton);
+
+        Button toTopButton = new Button(this);
+        toTopButton.setText("↑ 顶部");
+        toTopButton.setTextSize(12);
+        toTopButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                try {
+                    if (resultScroll != null) {
+                        resultScroll.fullScroll(View.FOCUS_UP);
+                    }
+                    if (mainScroll != null) {
+                        mainScroll.fullScroll(View.FOCUS_UP);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        resultHeader.addView(toTopButton);
+        root.addView(resultHeader);
+
+        resultScroll = new ScrollView(this);
+        resultScroll.setBackground(cardBackground());
+        resultScroll.setPadding(dp(10), dp(10), dp(10), dp(10));
+        resultScroll.setVerticalScrollBarEnabled(true);
+        LinearLayout.LayoutParams resultLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(200));
+        resultLp.topMargin = dp(6);
+        root.addView(resultScroll, resultLp);
+
         outputView = new TextView(this);
         outputView.setTypeface(Typeface.MONOSPACE);
         outputView.setTextSize(11);
         outputView.setTextIsSelectable(true);
-        root.addView(outputView);
+        outputView.setText("（尚无结果）");
+        resultScroll.addView(outputView);
 
         imageView = new ImageView(this);
         imageView.setAdjustViewBounds(true);
@@ -390,8 +457,121 @@ public final class MainActivity extends Activity {
                     }
                 });
             }
+            if (resultScroll != null) {
+                resultScroll.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        resultScroll.fullScroll(View.FOCUS_DOWN);
+                    }
+                });
+            }
         } catch (Throwable ignored) {
         }
+    }
+
+    private GradientDrawable cardBackground() {
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(0xFFFFFFFF);
+        gd.setCornerRadius(dp(8));
+        gd.setStroke(Math.max(1, dp(1)), 0xFFDDDDDD);
+        return gd;
+    }
+
+    /** 结果面板高度跟随内容，但最多占屏幕 42%，超出后只在面板内滚动。 */
+    private void fitResultScrollHeight() {
+        if (resultScroll == null || outputView == null) {
+            return;
+        }
+        outputView.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    int pad = resultScroll.getPaddingTop() + resultScroll.getPaddingBottom();
+                    int content = outputView.getHeight() + pad;
+                    int max = Math.max(dp(160),
+                            (int) (getResources().getDisplayMetrics().heightPixels * 0.42f));
+                    int h = Math.min(max, Math.max(dp(56), content));
+                    ViewGroup.LayoutParams lp = resultScroll.getLayoutParams();
+                    if (lp != null && lp.height != h) {
+                        lp.height = h;
+                        resultScroll.setLayoutParams(lp);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+    }
+
+    /** 非查询结果的普通文本输出（pong / 撤回留痕 / AI 总结）。 */
+    private void showPlainOutput(String text) {
+        lastQueryJson = null;
+        lastResultPretty = null;
+        if (rawToggleButton != null) {
+            rawToggleButton.setVisibility(View.GONE);
+        }
+        outputView.setText(text);
+        fitResultScrollHeight();
+    }
+
+    private void renderResultText() {
+        try {
+            if (lastQueryJson == null) {
+                return;
+            }
+            outputView.setText(showRawJson
+                    ? lastResultPretty
+                    : formatQueryResult(lastQueryJson));
+            if (rawToggleButton != null) {
+                rawToggleButton.setText(showRawJson ? "简洁列表" : "原始 JSON");
+            }
+            fitResultScrollHeight();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 把查询结果渲染成「一行一条消息」的紧凑列表，避免 2 空格缩进的 JSON 把页面撑得很高。 */
+    private String formatQueryResult(JSONObject obj) {
+        JSONArray msgs = obj.optJSONArray("messages");
+        int count = obj.optInt("count", msgs == null ? 0 : msgs.length());
+        JSONObject talker = obj.optJSONObject("talker");
+        String name = talker == null ? ""
+                : talker.optString("name", talker.optString("username", ""));
+        StringBuilder sb = new StringBuilder();
+        sb.append("共 ").append(count).append(" 条");
+        if (!name.isEmpty()) {
+            sb.append(" · ").append(name);
+        }
+        sb.append('\n');
+        if (msgs == null || msgs.length() == 0) {
+            sb.append("（没有消息）");
+            return sb.toString();
+        }
+        for (int i = 0; i < msgs.length(); i++) {
+            JSONObject m = msgs.optJSONObject(i);
+            if (m == null) {
+                continue;
+            }
+            String time = m.optString("time", "");
+            if (time.length() >= 16) {
+                time = time.substring(5, 16);
+            }
+            String sender = m.optString("senderName", "");
+            if (sender.isEmpty()) {
+                sender = "?";
+            }
+            String typeName = m.optString("typeName", "");
+            String content = m.optString("content", "").replace('\n', ' ');
+            if (content.length() > 200) {
+                content = content.substring(0, 200) + "…";
+            }
+            sb.append(i + 1).append(". ").append(time).append("  ")
+                    .append(sender).append("  ");
+            if (!typeName.isEmpty()) {
+                sb.append("[").append(typeName).append("] ");
+            }
+            sb.append(content).append('\n');
+        }
+        return sb.toString();
     }
 
     private TextView label(String text) {
@@ -529,7 +709,8 @@ public final class MainActivity extends Activity {
             resp.put("ok", true);
             resp.put("count", arr.length());
             resp.put("messages", arr);
-            outputView.setText(resp.toString(2));
+            resultTitleView.setText("撤回留痕");
+            showPlainOutput(resp.toString(2));
             statusView.setText("已留痕撤回消息共 " + arr.length() + " 条");
             refreshRevokedStatus();
             scrollToBottom();
@@ -680,7 +861,8 @@ public final class MainActivity extends Activity {
                         + "，insertHooked=" + obj.optBoolean("insertHooked")
                         + "，dbCount=" + obj.optInt("dbCount")
                         + "，微信版本=" + obj.optString("wechatVersion"));
-                outputView.setText(pretty);
+                resultTitleView.setText("连接诊断");
+                showPlainOutput(pretty);
                 Toast.makeText(this, "模块连接正常", Toast.LENGTH_SHORT).show();
                 scrollToBottom();
                 return;
@@ -688,6 +870,13 @@ public final class MainActivity extends Activity {
             if (obj.optBoolean("ok", false)) {
                 statusView.setText("查询成功，共 " + obj.optInt("count", 0) + " 条（已保存到 " + path + "）");
                 latestQueryResult = obj;
+                lastQueryJson = obj;
+                lastResultPretty = pretty;
+                showRawJson = false;
+                rawToggleButton.setText("原始 JSON");
+                rawToggleButton.setVisibility(View.VISIBLE);
+                resultTitleView.setText("查询结果 · 共 " + obj.optInt("count", 0) + " 条");
+                renderResultText();
             } else {
                 String err = obj.optString("error", "未知错误");
                 if (obj.has("candidates")) {
@@ -695,8 +884,9 @@ public final class MainActivity extends Activity {
                 }
                 statusView.setText("查询失败: " + err + "（诊断信息见下方 JSON debug 字段）");
                 latestQueryResult = null;
+                resultTitleView.setText("查询结果");
+                showPlainOutput(pretty);
             }
-            outputView.setText(pretty);
             scrollToBottom();
         } catch (Throwable t) {
             statusView.setText("读取结果失败: " + t);
@@ -721,7 +911,6 @@ public final class MainActivity extends Activity {
                 }
             }
             if (newest != null) {
-                outputView.setText("（上次查询结果）\n");
                 showResultFile(newest.getAbsolutePath());
             }
         } catch (Throwable ignored) {
@@ -791,7 +980,8 @@ public final class MainActivity extends Activity {
         lastSummaryBitmap = bmp;
         imageView.setImageBitmap(bmp);
         try {
-            outputView.setText(summary.toString(2));
+            resultTitleView.setText("AI 总结");
+            showPlainOutput(summary.toString(2));
         } catch (Throwable ignored) {
         }
         statusView.setText("AI 总结完成，图片已保存到 " + where);
