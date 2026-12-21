@@ -1,7 +1,11 @@
 package com.huangbh.wxlog;
 
 import java.lang.reflect.Method;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
@@ -39,6 +43,22 @@ final class WcdbHook {
     private static volatile int coreHookedCount = 0;
     private static volatile int compatHookedCount = 0;
 
+    // 运行时触发计数，用于诊断 hook 是否真的被调用（R8 内联会让命中的 hook 永不触发）
+    private static final AtomicInteger oldOpenFired = new AtomicInteger();
+    private static final AtomicInteger oldInsertFired = new AtomicInteger();
+    private static final AtomicInteger oldCallFired = new AtomicInteger();
+    private static final AtomicInteger coreCtorFired = new AtomicInteger();
+    private static final AtomicInteger coreGetHandleFired = new AtomicInteger();
+    private static final AtomicInteger compatCtorFired = new AtomicInteger();
+    private static final AtomicInteger compatWrapFired = new AtomicInteger();
+    private static final AtomicInteger compatCallFired = new AtomicInteger();
+    private static final AtomicInteger compatInsertFired = new AtomicInteger();
+
+    private static final Set<Object> SEEN_DBS =
+            Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>());
+    private static final Set<Object> WRAPPED_CORES =
+            Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>());
+
     static void install(ClassLoader loader) {
         synchronized (LOCK) {
             if (installed) {
@@ -64,16 +84,9 @@ final class WcdbHook {
             final XC_MethodHook callback = new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
+                    oldOpenFired.incrementAndGet();
                     try {
-                        Object db = param.getResult();
-                        if (db == null) {
-                            return;
-                        }
-                        String path = pathOf(db);
-                        if (path == null || path.isEmpty()) {
-                            return;
-                        }
-                        DbRegistry.offer(db, path);
+                        offerIfDatabase(param.getResult());
                     } catch (Throwable t) {
                         // 绝不向宿主抛异常
                         XposedEntry.safeLog("afterHookedMethod error: " + t);
@@ -99,6 +112,7 @@ final class WcdbHook {
             final XC_MethodHook insertCallback = new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
+                    oldInsertFired.incrementAndGet();
                     dispatchMessageInsert(param.args);
                 }
             };
@@ -109,6 +123,24 @@ final class WcdbHook {
                 safeWarn("WCDB insert hook installed: " + (set == null ? 0 : set.size()));
             } catch (Throwable t) {
                 safeWarn("hook insertWithOnConflict failed: " + t);
+            }
+
+            // 运行时兜底：这些方法体积大、不会被 R8 内联，查询/写入时会真正执行。
+            // 用 thisObject 拿到活的 SQLiteDatabase 实例，避免 open* 被内联后完全抓不到。
+            final XC_MethodHook oldUseHook = new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    oldCallFired.incrementAndGet();
+                    offerIfDatabase(param.thisObject);
+                }
+            };
+            for (String m : new String[]{"rawQuery", "query", "compileStatement",
+                    "insertWithOnConflict", "execSQL"}) {
+                try {
+                    XposedBridge.hookAllMethods(dbClass, m, oldUseHook);
+                } catch (Throwable t) {
+                    safeWarn("hook old " + m + " failed: " + t);
+                }
             }
 
             openHookedCount = hooked;
@@ -150,6 +182,7 @@ final class WcdbHook {
             final XC_MethodHook offerCtor = new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
+                    compatCtorFired.incrementAndGet();
                     offerIfDatabase(param.thisObject);
                 }
             };
@@ -172,6 +205,7 @@ final class WcdbHook {
                     XposedBridge.hookMethod(wrap, new XC_MethodHook() {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
+                            compatWrapFired.incrementAndGet();
                             offerIfDatabase(param.getResult());
                         }
                     });
@@ -186,12 +220,31 @@ final class WcdbHook {
                         compatClass, "insertWithOnConflict", new XC_MethodHook() {
                             @Override
                             protected void afterHookedMethod(MethodHookParam param) {
+                                compatInsertFired.incrementAndGet();
                                 dispatchMessageInsert(param.args);
+                                offerIfDatabase(param.thisObject);
                             }
                         });
                 compatHooked += set == null ? 0 : set.size();
             } catch (Throwable t) {
                 safeWarn("hook compat insertWithOnConflict failed: " + t);
+            }
+            // 运行时兜底：compat 的查询/写入方法不会被内联，thisObject 就是 compat 包装对象
+            final XC_MethodHook compatUseHook = new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    compatCallFired.incrementAndGet();
+                    offerIfDatabase(param.thisObject);
+                }
+            };
+            for (String m : new String[]{"rawQuery", "query", "compileStatement", "execSQL"}) {
+                try {
+                    java.util.Set<XC_MethodHook.Unhook> set =
+                            XposedBridge.hookAllMethods(compatClass, m, compatUseHook);
+                    compatHooked += set == null ? 0 : set.size();
+                } catch (Throwable t) {
+                    safeWarn("hook compat " + m + " failed: " + t);
+                }
             }
         }
 
@@ -200,28 +253,8 @@ final class WcdbHook {
             XC_MethodHook coreCtor = new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
-                    try {
-                        Object coreDb = param.thisObject;
-                        if (coreDb == null) {
-                            return;
-                        }
-                        String path = pathOf(coreDb);
-                        if (path == null || path.isEmpty()) {
-                            return;
-                        }
-                        if (compatRef != null) {
-                            try {
-                                Object wrapper = XposedHelpers.callStaticMethod(compatRef, "wrap", coreDb);
-                                if (wrapper != null) {
-                                    DbRegistry.offer(wrapper, path);
-                                }
-                            } catch (Throwable t) {
-                                safeWarn("wrap core Database failed: " + t);
-                            }
-                        }
-                    } catch (Throwable t) {
-                        safeWarn("core Database ctor hook error: " + t);
-                    }
+                    coreCtorFired.incrementAndGet();
+                    tryCaptureCore(param.thisObject, compatRef);
                 }
             };
             try {
@@ -230,6 +263,18 @@ final class WcdbHook {
                 coreHooked = set == null ? 0 : set.size();
             } catch (Throwable t) {
                 safeWarn("hook core Database ctors failed: " + t);
+            }
+            // 运行时兜底：Handle 获取（每次查询都会走），thisObject 是 core.Database
+            try {
+                XposedBridge.hookAllMethods(coreClass, "getHandle", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        coreGetHandleFired.incrementAndGet();
+                        tryCaptureCore(param.thisObject, compatRef);
+                    }
+                });
+            } catch (Throwable t) {
+                safeWarn("hook core getHandle failed: " + t);
             }
         }
 
@@ -246,12 +291,43 @@ final class WcdbHook {
             if (db == null) {
                 return;
             }
+            synchronized (SEEN_DBS) {
+                if (SEEN_DBS.contains(db)) {
+                    return;
+                }
+            }
             String path = pathOf(db);
             if (path != null && !path.isEmpty()) {
+                synchronized (SEEN_DBS) {
+                    SEEN_DBS.add(db);
+                }
                 DbRegistry.offer(db, path);
             }
         } catch (Throwable t) {
             safeWarn("offer db failed: " + t);
+        }
+    }
+
+    private static void tryCaptureCore(Object coreDb, Class<?> compatClass) {
+        try {
+            if (coreDb == null || compatClass == null) {
+                return;
+            }
+            synchronized (WRAPPED_CORES) {
+                if (!WRAPPED_CORES.add(coreDb)) {
+                    return;
+                }
+            }
+            String path = pathOf(coreDb);
+            if (path == null || path.isEmpty()) {
+                return;
+            }
+            Object wrapper = XposedHelpers.callStaticMethod(compatClass, "wrap", coreDb);
+            if (wrapper != null) {
+                DbRegistry.offer(wrapper, path);
+            }
+        } catch (Throwable t) {
+            safeWarn("tryCaptureCore failed: " + t);
         }
     }
 
@@ -331,6 +407,42 @@ final class WcdbHook {
 
     static int getCompatHookedCount() {
         return compatHookedCount;
+    }
+
+    static int getOldOpenFired() {
+        return oldOpenFired.get();
+    }
+
+    static int getOldInsertFired() {
+        return oldInsertFired.get();
+    }
+
+    static int getOldCallFired() {
+        return oldCallFired.get();
+    }
+
+    static int getCoreCtorFired() {
+        return coreCtorFired.get();
+    }
+
+    static int getCoreGetHandleFired() {
+        return coreGetHandleFired.get();
+    }
+
+    static int getCompatCtorFired() {
+        return compatCtorFired.get();
+    }
+
+    static int getCompatWrapFired() {
+        return compatWrapFired.get();
+    }
+
+    static int getCompatCallFired() {
+        return compatCallFired.get();
+    }
+
+    static int getCompatInsertFired() {
+        return compatInsertFired.get();
     }
 
     static int getStdOpenHookedCount() {
