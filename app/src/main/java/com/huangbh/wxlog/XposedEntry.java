@@ -51,6 +51,11 @@ public final class XposedEntry implements IXposedHookLoadPackage {
                         WcdbHook.markAppOnCreate();
                         Object app = param.thisObject;
                         if (app instanceof Context) {
+                            // 微信用 Tinker 补丁 dex，应用自己实际的 ClassLoader 是
+                            // Context.getClassLoader()（LoadedApk 中被 Tinker 替换过），
+                            // 和 handleLoadPackage 拿到的 lpparam.classLoader 不是同一个，
+                            // 必须用它再装一次 hook 才能命中运行时的那些类。
+                            WcdbHook.install(((Context) app).getClassLoader());
                             ReceiverRegistrar.ensureRegisteredWith((Context) app);
                         }
                     } catch (Throwable ignored) {
@@ -68,6 +73,7 @@ public final class XposedEntry implements IXposedHookLoadPackage {
                 protected void afterHookedMethod(MethodHookParam param) {
                     try {
                         if (param.args != null && param.args.length > 0 && param.args[0] instanceof Context) {
+                            WcdbHook.install(((Context) param.args[0]).getClassLoader());
                             ReceiverRegistrar.ensureRegisteredWith((Context) param.args[0]);
                         }
                     } catch (Throwable ignored) {

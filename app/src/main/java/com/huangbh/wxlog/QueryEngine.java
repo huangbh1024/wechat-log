@@ -271,6 +271,7 @@ final class QueryEngine {
             debug.put("launcherCreateFired", WcdbHook.getLauncherCreateFired());
             debug.put("handleCallFired", WcdbHook.getHandleCallFired());
             debug.put("ormCallFired", WcdbHook.getOrmCallFired());
+            debug.put("loaderNames", WcdbHook.getLoaderNames());
             debug.put("insertHooked", WcdbHook.isInsertHooked());
             debug.put("lastHookError", WcdbHook.getLastError());
             debug.put("dbCount", all.size());

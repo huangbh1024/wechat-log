@@ -62,12 +62,33 @@ final class WcdbHook {
             Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>());
     private static final Set<Object> WRAPPED_CORES =
             Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>());
+    /**
+     * 微信 8.x 用 Tinker 补丁 dex，真正的业务类由 TinkerClassLoader 加载，
+     * 和 handleLoadPackage 时拿到的 lpparam.classLoader 不是同一个 ClassLoader，
+     * 同一份类加载出的 Class 对象不同，所以必须按 ClassLoader 逐个装 hook。
+     */
+    private static final Set<ClassLoader> INSTALLED_LOADERS =
+            Collections.newSetFromMap(new IdentityHashMap<ClassLoader, Boolean>());
+    private static volatile boolean stdSqliteHooked = false;
+    private static volatile String loaderNames = "";
 
     static void install(ClassLoader loader) {
+        if (loader == null) {
+            return;
+        }
         synchronized (LOCK) {
-            if (installed) {
+            if (INSTALLED_LOADERS.contains(loader)) {
                 return;
             }
+            INSTALLED_LOADERS.add(loader);
+            String name = loader.getClass().getName();
+            loaderNames = loaderNames.isEmpty() ? name : loaderNames + "," + name;
+            safeWarn("install hooks for loader: " + name);
+            installLocked(loader);
+        }
+    }
+
+    private static void installLocked(ClassLoader loader) {
             wechatLoader = loader;
             Class<?> dbClass = null;
             try {
@@ -81,7 +102,8 @@ final class WcdbHook {
                 // WCDB 类找不到时也尝试标准 SQLite（兼容未来数据库层变化），不直接返回
                 installStdSqlite(loader);
                 installWcdbCoreHooks(loader);
-                installed = stdOpenHookedCount > 0 || coreHookedCount > 0 || compatHookedCount > 0;
+                installed = installed || stdOpenHookedCount > 0
+                        || coreHookedCount > 0 || compatHookedCount > 0;
                 return;
             }
 
@@ -150,10 +172,9 @@ final class WcdbHook {
             openHookedCount = hooked;
             installStdSqlite(loader);
             installWcdbCoreHooks(loader);
-            installed = hooked > 0 || stdOpenHookedCount > 0
+            installed = installed || hooked > 0 || stdOpenHookedCount > 0
                     || coreHookedCount > 0 || compatHookedCount > 0;
             safeWarn("WCDB open hooks installed: " + hooked);
-        }
     }
 
     /**
@@ -444,6 +465,10 @@ final class WcdbHook {
     }
 
     private static void installStdSqlite(ClassLoader loader) {
+        if (stdSqliteHooked) {
+            return;
+        }
+        stdSqliteHooked = true;
         try {
             Class<?> stdClass = XposedHelpers.findClass("android.database.sqlite.SQLiteDatabase", loader);
             final XC_MethodHook cb = new XC_MethodHook() {
@@ -544,6 +569,10 @@ final class WcdbHook {
 
     static int getOrmCallFired() {
         return ormCallFired.get();
+    }
+
+    static String getLoaderNames() {
+        return loaderNames;
     }
 
     static int getStdOpenHookedCount() {

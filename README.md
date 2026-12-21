@@ -11,6 +11,9 @@
   以及新版（WCDB 2.x）`com.tencent.wcdb.core.Database` 构造 / `com.tencent.wcdb.compat.SQLiteDatabase`
   （`wrap`、构造、`insertWithOnConflict`），在 after hook 里拿到**微信自己已经打开、已经解密好的数据库对象**；
   微信 8.0.79 的 `EnMicroMsg.db` 走的是新版 core/compat API，只 hook 旧版 `open*` 拿不到消息库；
+  另外 8.x 用 Tinker 补丁 dex 加载业务类，`handleLoadPackage` 拿到的 `lpparam.classLoader` 和运行时真正
+  加载 WCDB 类的 `TinkerClassLoader`（`Context.getClassLoader()`）不是同一个，所以要在 `Application.onCreate`
+  时再用应用自己的 ClassLoader 装一次 hook（见 `WcdbHook.install` / `pong.loaderNames`）；
 - 收到模块 APP 发来的查询广播后，用 `rawQuery` 只读查询 `message` 表；
 - 支持按「某个人 / 某个群 + 当前最近 N 条 / 某个时间段」查询，返回 JSON；
 - APP 侧可调用 Claude（`claude-opus-5-5`）对最近一次查询结果做结构化总结，并在本地用 Canvas 渲染成一张 1080px 宽的总结卡片 PNG（写入相册 `Pictures/WxLog/`）；
@@ -268,6 +271,6 @@ extras:
 - 查询历史区间依赖 `createTime` / `talker` 索引；超大数据库的大范围查询会较慢，建议分时间段 + `limit/offset`。
 - `Config.TOKEN` 是骨架级固定令牌；Android 14+ 另有调用包校验（仅模块包和 shell），低版本上仅靠 token。
   **正式使用前请改成自己的随机值，并保持模块本地自用、不公开分发。**
-- 微信升级版本后若 WCDB 类名或表结构变化，需要重新验证；先看连接诊断 `pong` 里 `coreHooked` / `compatHooked` 是否大于 0，以及 `dbPaths` 是否包含 `EnMicroMsg.db`。
+- 微信升级版本后若 WCDB 类名或表结构变化，需要重新验证；先看连接诊断 `pong` 里 `coreHooked` / `compatHooked` 是否大于 0，`loaderNames` 是否包含 Tinker 的 ClassLoader，以及 `dbPaths` 是否包含 `EnMicroMsg.db`。
 - 本模块属于非官方 hook 手段，违反微信用户协议，存在账号风控与合规风险，请自行评估并在小号上先行验证。
 - AI 总结与图片渲染功能未在真机验证；Anthropic Java SDK 依赖 OkHttp/Jackson，已在 Android 编译链路下打包通过，如运行期出现 SDK 兼容问题可在 `AiSummaryEngine` 中替换为直接 HTTP 调用。
