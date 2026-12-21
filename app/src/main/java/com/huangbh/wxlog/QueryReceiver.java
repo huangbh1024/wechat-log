@@ -91,7 +91,10 @@ final class QueryReceiver extends BroadcastReceiver {
         o.put("sdkInt", Build.VERSION.SDK_INT);
         o.put("hookInstalled", WcdbHook.isInstalled());
         o.put("wcdbClassFound", WcdbHook.isWcdbClassFound());
+        o.put("wcdbCoreClassFound", WcdbHook.isWcdbCoreClassFound());
         o.put("openHooked", WcdbHook.getOpenHookedCount());
+        o.put("coreHooked", WcdbHook.getCoreHookedCount());
+        o.put("compatHooked", WcdbHook.getCompatHookedCount());
         o.put("stdOpenHooked", WcdbHook.getStdOpenHookedCount());
         o.put("insertHooked", WcdbHook.isInsertHooked());
         o.put("lastHookError", WcdbHook.getLastError());

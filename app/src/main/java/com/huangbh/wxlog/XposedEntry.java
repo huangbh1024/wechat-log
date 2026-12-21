@@ -12,8 +12,9 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 /**
  * LSPosed / Xposed 入口。
  *
- * 稳定性设计：整个模块只 hook 微信进程里一个"非混淆"的框架层类
- * com.tencent.wcdb.database.SQLiteDatabase 的静态 open* 方法，
+ * 稳定性设计：整个模块只 hook 微信进程里"非混淆"的 WCDB 公开类
+ * （旧版 com.tencent.wcdb.database.SQLiteDatabase 的静态 open* 方法，
+ * 以及新版 com.tencent.wcdb.core.Database / com.tencent.wcdb.compat.SQLiteDatabase），
  * 且只在方法返回后观察结果（不修改参数、不修改返回值）。
  * 不 hook 任何 com.tencent.mm.* 业务类，不 hook 应用生命周期。
  */

@@ -253,7 +253,10 @@ final class QueryEngine {
         JSONArray dbDebug = new JSONArray();
         try {
             debug.put("wcdbClassFound", WcdbHook.isWcdbClassFound());
+            debug.put("wcdbCoreClassFound", WcdbHook.isWcdbCoreClassFound());
             debug.put("openHooked", WcdbHook.getOpenHookedCount());
+            debug.put("coreHooked", WcdbHook.getCoreHookedCount());
+            debug.put("compatHooked", WcdbHook.getCompatHookedCount());
             debug.put("stdOpenHooked", WcdbHook.getStdOpenHookedCount());
             debug.put("insertHooked", WcdbHook.isInsertHooked());
             debug.put("lastHookError", WcdbHook.getLastError());
