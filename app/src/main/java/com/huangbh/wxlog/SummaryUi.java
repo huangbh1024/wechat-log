@@ -15,6 +15,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.util.Calendar;
+import java.util.List;
 
 /**
  * 微信进程内的弹窗：选日期 → 进度 → 结果预览；以及 AI 设置（Base URL / Model / API Key）。
@@ -249,6 +250,25 @@ public final class SummaryUi {
         ll.addView(label(a, "同一群最短触发间隔（分钟）"));
         ll.addView(etCooldown);
 
+        // 白名单：只读展示 + 一键清空（增删走群里的 @ 命令，好友自动是管理员）
+        final TextView tvWhitelist = new TextView(a);
+        tvWhitelist.setText(whitelistText(a));
+        ll.addView(label(a, "白名单（非好友在白名单内也能 @艾特总结；好友自动为管理员）"));
+        ll.addView(tvWhitelist);
+        if (!Whitelist.list(a).isEmpty()) {
+            TextView tvClear = new TextView(a);
+            tvClear.setText("清空白名单（点击）");
+            tvClear.setTextColor(0xFF2563EB);
+            tvClear.setPadding(0, dp(a, 8), 0, 0);
+            tvClear.setOnClickListener(v -> {
+                Whitelist.clear(a);
+                tvWhitelist.setText("（空）");
+                tvClear.setText("已清空");
+                tvClear.setEnabled(false);
+            });
+            ll.addView(tvClear);
+        }
+
         AlertDialog.Builder b = new AlertDialog.Builder(a)
                 .setTitle("自动总结设置")
                 .setView(ll)
@@ -281,7 +301,28 @@ public final class SummaryUi {
     private static String autoToggleText(boolean on) {
         return "自动总结：" + (on ? "已开启（点击关闭）" : "已关闭（点击开启）")
                 + "\n群里有人 @我 并包含关键词时，自动总结当天群聊并把日报图片发到群里"
-                + "\n（消息里带时间则只总结该时间段；非好友只回文本说明，不总结；会过滤触发消息和自己的总结图片）";
+                + "\n（消息里带时间则只总结该时间段；好友自动为管理员，非好友需在白名单内；"
+                + "会过滤触发消息和自己的总结图片）";
+    }
+
+    private static String whitelistText(Activity a) {
+        List<String> ids = Whitelist.list(a);
+        if (ids.isEmpty()) {
+            return "（空）";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String wxid : ids) {
+            if (sb.length() > 0) {
+                sb.append("、");
+            }
+            String name = null;
+            try {
+                name = QueryEngine.displayName(wxid);
+            } catch (Throwable ignored) {
+            }
+            sb.append(name == null || name.isEmpty() ? wxid : name);
+        }
+        return sb.toString();
     }
 
     private static String displayName(String talker) {

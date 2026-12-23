@@ -3,15 +3,18 @@ package com.huangbh.wxlog;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * 只读查询引擎，运行在微信进程内。
@@ -109,6 +112,335 @@ final class QueryEngine {
         } catch (Throwable t) {
             return null;
         }
+    }
+
+    /**
+     * 按备注名 / 昵称 / 微信号 / wxid 反查联系人 username（用于白名单命令里被 @ 的人）。
+     * 按上面的顺序逐级精确匹配，只有某个字段唯一命中时才返回；查不到或命中多个返回 null。
+     */
+    static String resolveUsername(String name) {
+        if (name == null) {
+            return null;
+        }
+        String target = name.trim();
+        if (target.isEmpty()) {
+            return null;
+        }
+        try {
+            FindResult fr = findMessageDb();
+            if (fr.ctx == null) {
+                return null;
+            }
+            Object db = fr.ctx.db;
+            List<String> tables = listTables(db);
+            String rcontact = findTable(tables, "rcontact");
+            if (rcontact == null) {
+                return null;
+            }
+            Set<String> rawCols = columns(db, rcontact);
+            Map<String, String> cm = new HashMap<>();
+            for (String k : new String[]{"username", "alias", "conRemark", "nickname"}) {
+                for (String c : rawCols) {
+                    if (c.equalsIgnoreCase(k)) {
+                        cm.put(k, c);
+                        break;
+                    }
+                }
+            }
+            String uCol = cm.get("username");
+            if (uCol == null) {
+                return null;
+            }
+            for (String k : new String[]{"conRemark", "nickname", "alias", "username"}) {
+                String f = cm.get(k);
+                if (f == null) {
+                    continue;
+                }
+                LinkedHashSet<String> ids = new LinkedHashSet<>();
+                String sql = "SELECT " + q(uCol) + " AS u FROM " + q(rcontact)
+                        + " WHERE " + q(f) + " = ? LIMIT 20";
+                try (RefCursor c = RefCursor.query(db, sql, new String[]{target})) {
+                    while (c.moveToNext()) {
+                        String u = c.getString("u");
+                        if (u != null && !u.isEmpty()) {
+                            ids.add(u);
+                        }
+                    }
+                }
+                if (ids.size() == 1) {
+                    return ids.iterator().next();
+                }
+                if (ids.size() > 1) {
+                    ChatHook.log("resolveUsername ambiguous: field=" + k + " count=" + ids.size());
+                    return null;
+                }
+            }
+            return null;
+        } catch (Throwable t) {
+            ChatHook.log("resolveUsername failed: " + t);
+            return null;
+        }
+    }
+
+    /**
+     * 按「群昵称」反查群成员 wxid。微信 @ 插入的是群昵称（群名片），不一定等于 rcontact
+     * 里的备注/昵称，所以要从 chatroom 表里找：优先解析 RoomData（protobuf：
+     * 成员列表里 wxID 在字段 1、displayName/群昵称 在字段 2），再兜底尝试文本成员列表列。
+     *
+     * 返回 null 表示没找到或无法解析。
+     */
+    static String resolveGroupMemberByNickname(String talker, String name) {
+        if (talker == null || talker.isEmpty() || name == null) {
+            return null;
+        }
+        String target = name.trim();
+        if (target.isEmpty()) {
+            return null;
+        }
+        try {
+            FindResult fr = findMessageDb();
+            if (fr.ctx == null) {
+                return null;
+            }
+            Object db = fr.ctx.db;
+            List<String> tables = listTables(db);
+            String chatroom = findTable(tables, "chatroom");
+            if (chatroom == null) {
+                ChatHook.log("group nickname resolve: chatroom table not found");
+                return null;
+            }
+            Set<String> rawCols = columns(db, chatroom);
+            String keyCol = null;
+            for (String c : rawCols) {
+                if (c.equalsIgnoreCase("chatroomname") || c.equalsIgnoreCase("username")
+                        || c.equalsIgnoreCase("chatroom")) {
+                    keyCol = c;
+                    break;
+                }
+            }
+            if (keyCol == null) {
+                ChatHook.log("group nickname resolve: no key column in chatroom, cols=" + rawCols);
+                return null;
+            }
+            String sql = "SELECT * FROM " + q(chatroom) + " WHERE " + q(keyCol) + " = ? LIMIT 1";
+            try (RefCursor c = RefCursor.query(db, sql, new String[]{talker})) {
+                if (!c.moveToNext()) {
+                    ChatHook.log("group nickname resolve: no chatroom row for talker");
+                    return null;
+                }
+                String[] colNames = c.getColumnNames();
+                // 1) RoomData protobuf
+                for (String cn : colNames) {
+                    if (cn == null) {
+                        continue;
+                    }
+                    String low = cn.toLowerCase(Locale.ROOT);
+                    if (low.contains("roomdata") || low.contains("room_data")) {
+                        byte[] blob = c.getBlob(cn);
+                        if (blob != null && blob.length > 0) {
+                            String wxid = findMemberInRoomData(blob, target);
+                            ChatHook.log("group nickname resolve: roomdata col=" + cn
+                                    + " bytes=" + blob.length + " hit=" + (wxid != null));
+                            if (wxid != null && !wxid.isEmpty()) {
+                                return wxid;
+                            }
+                        }
+                    }
+                }
+                // 2) 兜底：文本形式的成员 wxid 列表 + 群昵称列表
+                String userIds = null;
+                String userNames = null;
+                for (String cn : colNames) {
+                    if (cn == null) {
+                        continue;
+                    }
+                    String low = cn.toLowerCase(Locale.ROOT);
+                    if (low.contains("usernamelist") || low.contains("username_list")
+                            || low.contains("memberlist") || low.contains("member_list")) {
+                        userIds = cn;
+                    } else if (low.contains("displaynamelist") || low.contains("display_name_list")
+                            || low.contains("memberdisplayname") || low.contains("member_displayname")) {
+                        userNames = cn;
+                    }
+                }
+                if (userIds != null && userNames != null) {
+                    String wxid = matchPairedLists(c.getString(userIds), c.getString(userNames), target);
+                    ChatHook.log("group nickname resolve: text list cols=" + userIds + "/" + userNames
+                            + " hit=" + (wxid != null));
+                    if (wxid != null && !wxid.isEmpty()) {
+                        return wxid;
+                    }
+                } else {
+                    ChatHook.log("group nickname resolve: no roomdata/text-list cols, cols="
+                            + java.util.Arrays.toString(colNames));
+                }
+            }
+        } catch (Throwable t) {
+            ChatHook.log("group nickname resolve failed: " + t);
+        }
+        return null;
+    }
+
+    /** 在 RoomData(protobuf) 里找 displayName == target 的成员 wxid */
+    private static String findMemberInRoomData(byte[] data, String target) {
+        if (data == null || data.length == 0) {
+            return null;
+        }
+        int pos = 0;
+        while (pos < data.length) {
+            long[] key = readVarint(data, pos, data.length);
+            if (key == null) {
+                return null;
+            }
+            int field = (int) (key[0] >>> 3);
+            int wire = (int) (key[0] & 7);
+            pos = (int) key[1];
+            if (wire == 2) {
+                long[] len = readVarint(data, pos, data.length);
+                if (len == null) {
+                    return null;
+                }
+                int start = (int) len[1];
+                int size = (int) len[0];
+                int end = start + size;
+                if (size < 0 || end < start || end > data.length) {
+                    return null;
+                }
+                String wxid = matchMemberMessage(data, start, end, target);
+                if (wxid != null) {
+                    return wxid;
+                }
+                pos = end;
+            } else if (wire == 0) {
+                long[] v = readVarint(data, pos, data.length);
+                if (v == null) {
+                    return null;
+                }
+                pos = (int) v[1];
+            } else if (wire == 1) {
+                pos += 8;
+            } else if (wire == 5) {
+                pos += 4;
+            } else {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    /** 解析一个成员子消息：字段 1=wxid，字段 2=群昵称(displayName) */
+    private static String matchMemberMessage(byte[] data, int start, int end, String target) {
+        int pos = start;
+        String wxid = null;
+        String display = null;
+        List<String> strings = new ArrayList<>();
+        while (pos < end) {
+            long[] key = readVarint(data, pos, end);
+            if (key == null) {
+                break;
+            }
+            int field = (int) (key[0] >>> 3);
+            int wire = (int) (key[0] & 7);
+            pos = (int) key[1];
+            if (wire == 2) {
+                long[] len = readVarint(data, pos, end);
+                if (len == null) {
+                    break;
+                }
+                int s = (int) len[1];
+                int size = (int) len[0];
+                int e = s + size;
+                if (size < 0 || e < s || e > end) {
+                    break;
+                }
+                String str = new String(data, s, size, StandardCharsets.UTF_8);
+                strings.add(str);
+                if (field == 1) {
+                    wxid = str;
+                } else if (field == 2) {
+                    display = str;
+                }
+                pos = e;
+            } else if (wire == 0) {
+                long[] v = readVarint(data, pos, end);
+                if (v == null) {
+                    break;
+                }
+                pos = (int) v[1];
+            } else if (wire == 1) {
+                pos += 8;
+            } else if (wire == 5) {
+                pos += 4;
+            } else {
+                break;
+            }
+        }
+        if (wxid != null && !wxid.isEmpty() && target.equals(display)) {
+            return wxid;
+        }
+        // 字段编号不一致时的宽松兜底：某个字符串正好是群昵称，另一个像 username 的字符串就当 wxid
+        if (strings.contains(target)) {
+            for (String s : strings) {
+                if (!s.equals(target) && looksLikeUsername(s)) {
+                    return s;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean looksLikeUsername(String s) {
+        if (s == null || s.isEmpty() || s.length() > 128) {
+            return false;
+        }
+        if (s.startsWith("wxid_") || s.contains("@chatroom")) {
+            return true;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            if (!(Character.isLetterOrDigit(ch) || ch == '_' || ch == '-' || ch == '.')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String matchPairedLists(String ids, String names, String target) {
+        if (ids == null || names == null || ids.isEmpty() || names.isEmpty()) {
+            return null;
+        }
+        String[][] pairs = new String[][]{
+                {";", ";"}, {",", ","}, {"\u0001", "\u0001"}, {"\u0005", "\u0005"}, {"\n", "\n"},
+                {";", "、"}, {",", "、"}, {"\u0001", "、"}, {"\u0005", "、"}, {"\n", "、"}
+        };
+        for (String[] pair : pairs) {
+            String[] idArr = ids.split(Pattern.quote(pair[0]), -1);
+            String[] nmArr = names.split(Pattern.quote(pair[1]), -1);
+            if (idArr.length != nmArr.length || idArr.length <= 1) {
+                continue;
+            }
+            for (int i = 0; i < nmArr.length; i++) {
+                if (target.equals(nmArr[i].trim()) && !idArr[i].trim().isEmpty()) {
+                    return idArr[i].trim();
+                }
+            }
+        }
+        return null;
+    }
+
+    private static long[] readVarint(byte[] data, int pos, int limit) {
+        long result = 0;
+        int shift = 0;
+        int i = pos;
+        while (i < limit && shift < 64) {
+            int b = data[i++] & 0xFF;
+            result |= (long) (b & 0x7F) << shift;
+            if ((b & 0x80) == 0) {
+                return new long[]{result, i};
+            }
+            shift += 7;
+        }
+        return null;
     }
 
     /**

@@ -17,6 +17,7 @@ final class RefCursor implements Closeable {
     private Method mColIndex;
     private Method mIsNull;
     private Method mGetString;
+    private Method mGetBlob;
     private Method mGetLong;
     private Method mGetInt;
     private Method mClose;
@@ -128,6 +129,21 @@ final class RefCursor implements Closeable {
         }
         Object r = invoke(mGetString, cursor, i);
         return r == null ? null : r.toString();
+    }
+
+    byte[] getBlob(String col) {
+        int i = index(col);
+        if (i < 0 || isNull(i)) {
+            return null;
+        }
+        if (mGetBlob == null) {
+            mGetBlob = findWithArg("getBlob", int.class);
+        }
+        if (mGetBlob == null) {
+            return null;
+        }
+        Object r = invoke(mGetBlob, cursor, i);
+        return r instanceof byte[] ? (byte[]) r : null;
     }
 
     long getLong(String col) {
