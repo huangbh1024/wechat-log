@@ -27,6 +27,8 @@ public final class Config {
     public static final String PREF_AUTO_ENABLED = "auto_enabled";
     public static final String PREF_AUTO_KEYWORD = "auto_keyword";
     public static final String PREF_AUTO_COOLDOWN_MIN = "auto_cooldown_min";
+    // 「@艾特总结」白名单：保存被授权用户的 wxid（StringSet）
+    public static final String PREF_WHITELIST = "auto_whitelist";
 
     public static final String DEFAULT_AUTO_KEYWORD = "总结";
     public static final int DEFAULT_AUTO_COOLDOWN_MIN = 5;

@@ -15,11 +15,14 @@
   保存到相册 `Pictures/WxLog/`；点「发送」把图片用微信自己的 `SendImgProxyUI` 直接发到当前会话；
 - **自动总结（@我 + 关键词）**：群里有人 **@ 本账号** 并且消息里**包含关键词**（默认 `总结`）时，
   自动总结该群**当天**（或消息里指定的时间段）的聊天记录，并把生成的日报图片**直接发回这个群**（无需手动点发送）；
-  - 发送者不是本账号好友时**不总结**，直接回一段文本说明「不是该账号好友，暂不支持 @艾特总结」；
+  - 发送者是本账号好友时自动视为**管理员**，可直接使用；非好友只有在**白名单**内才能用，
+    否则**不总结**，回一段文本说明「不是该账号好友且不在白名单内，暂不支持 @艾特总结」；
+  - 管理员可以在群里 **@本账号** 发文字命令管理白名单，如 `@本账号 将@某某某 设置为白名单`、
+    `@本账号 将@某某某 移出白名单`；白名单按 wxid 保存在微信进程自己的 SharedPreferences；
   - 消息里可带时间范围，如「@我 总结一下昨天」「@我 总结 12月20日下午2点到4点」「@我 总结最近两小时」，
     只总结该时间段；不写时间默认今天全天；
   - 参与总结的聊天记录会过滤掉**触发的那条 @ 消息**和**自己发过的总结图片**；
-- 自动总结的开关 / 关键词 / 冷却时间可在「长按表情 → 自动总结设置」或微信「设置」页最下方修改。
+- 自动总结的开关 / 关键词 / 冷却时间 / 白名单（查看与清空）可在「长按表情 → 自动总结设置」或微信「设置」页最下方修改。
 
 ## 2. 稳定性 / 低风控设计
 
@@ -49,15 +52,16 @@ app/src/main/
     ├── RefCursor.java                  WCDB Cursor 反射封装
     ├── MessageParser.java              消息类型渲染、appmsg XML 摘要、群 sender 拆分
     ├── ChatHook.java                   长按表情识别（Activity.dispatchTouchEvent）+ 记录前台 Activity
-    ├── SummaryUi.java                  微信内弹窗：日期选择 / 进度 / 结果预览 / AI 设置 / 自动总结设置
+    ├── SummaryUi.java                  微信内弹窗：日期选择 / 进度 / 结果预览 / AI 设置 / 自动总结设置（含白名单）
     ├── SummaryTask.java                取数 → 提示词 → AI → 稿件解析 → 渲染 → 保存
     ├── AiClient.java                   OpenAI 兼容 /chat/completions 调用（输出截断时自动续写）
     ├── AiSettings.java                 AI 配置（Base URL / Model / API Key）读写
     ├── DailyIssue.java                 《群聊日报》稿件 JSON 解析与规范化
-    ├── MentionWatcher.java             识别群聊「@我 + 关键词」并触发自动总结（微信进程）
+    ├── MentionWatcher.java             识别群聊「@我 + 关键词」并触发自动总结、处理管理员的白名单命令（微信进程）
     ├── TimeRangeParser.java            从 @ 消息正文里识别时间 / 时间段（今天、昨天、12月20日下午2点到4点、最近两小时…）
     ├── SummaryImageStore.java          记录本账号发出的总结图片（msgId / 时间兜底），总结时用它过滤掉这些图片
     ├── AutoSettings.java               自动总结开关 / 关键词 / 冷却时间
+    ├── Whitelist.java                  「@艾特总结」白名单读写 + 管理员命令解析
     ├── AutoSummary.java                自动总结流程：SummaryTask → 自动发送图片 → Toast 提示
     ├── WeChatSender.java               拉起微信自己的 SendImgProxyUI 把图片发到指定会话；非好友提示文本走微信自己的文本发送入口
     ├── SettingsEntry.java              微信「设置」页底部的两个设置入口
@@ -85,14 +89,16 @@ echo "sdk.dir=/path/to/android-sdk" > local.properties
 3. **强制停止并重新启动微信**（让模块在微信进程启动时完成 hook）。
 4. 微信 → 我 → 设置 → 最下方：
    - **WxLog AI 设置（Base URL / API Key）**：填 Base URL、模型、API Key；
-   - **WxLog 自动总结设置（@我 + 关键词）**：开关、关键词、同一群冷却分钟数。
+   - **WxLog 自动总结设置（@我 + 关键词）**：开关、关键词、同一群冷却分钟数、白名单查看/清空。
    （也可以在聊天页长按表情的菜单里进入这两项设置。）
 5. **手动总结**：在聊天 / 群聊里长按输入框右侧的「表情」按钮约 0.4 秒 → 弹出「是否总结…」→
    选「总结今天」或「选择日期…」→ 等待 AI 写完 → 结果弹窗里预览图片，点「发送」直接发到当前会话
    （图片同时保存在相册 `Pictures/WxLog/wxlog_daily_<时间>.png`）。
 6. **自动总结**：不用任何操作——群里有人 @ 你并带上关键词时，自动生成日报并直接把图片发到该群，
    完成后微信里会 Toast「群聊日报已发送到「群名」」。消息里带时间（如「总结昨天」「总结 12月20日下午2点到4点」
-   「总结最近两小时」）就只总结那段时间；发送者不是本账号好友时不会总结，只回一条文本说明不支持。
+   「总结最近两小时」）就只总结那段时间；好友（管理员）可直接用，非好友需在白名单内，否则只回一条文本说明不支持。
+7. **白名单**：管理员（本账号好友）在群里 @ 你并发送 `将@某某某 设置为白名单`（或 `将@某某某 移出白名单`），
+   被加入白名单的非好友也能正常使用 @ 艾特总结。
 
 > 查看模块状态日志：LSPosed 日志（`/data/adb/lspd/log/modules_*.log`）里的 `WxLog:` 行，
 > 例如 `WCDB insert hook installed`、`WCDB core/compat hooks installed`、`mention check: ...`、
@@ -138,11 +144,17 @@ echo "sdk.dir=/path/to/android-sdk" > local.properties
               · 去掉 "[发送者wxid]:\n" 前缀得到正文
               · @我 判定：正文含 "@本人昵称 / 备注 / alias / wxid"
                            或 msgSource 里含本人 wxid（本人身份来自 userinfo + rcontact，5 分钟缓存）
+              · 白名单命令判定：正文含「白名单」且带增删动词（设置/加入/移出/移除…）
+                  · 发送者是好友（管理员）→ 解析被 @ 的人（msgSource 的 atuserlist 优先，
+                    rcontact 备注/昵称/alias/username 兜底）→ Whitelist.add / remove(wxid) → 回一条文本结果
+                    （不占用同群冷却，也不触发总结）
+                  · 发送者不是好友 → 回「只有本账号的好友（管理员）可以设置白名单」后结束
               · 关键词判定：正文包含配置的关键词（忽略大小写）
+              · 权限校验：QueryEngine.isFriend(sender) 查 rcontact.type / verifyFlag，
+                再看 Whitelist.contains(sender)（白名单按 wxid 存在 wxlog_prefs 的 auto_whitelist）
+                  · 明确不是好友且不在白名单 → WeChatSender.sendText(talker, NOT_FRIEND_REPLY) 后直接结束（不调 AI）
+                  · 是好友（管理员）/ 在白名单内 / 无法判断 → 继续
               · 同群冷却 + 同一条消息去重
-              · 好友校验：QueryEngine.isFriend(sender) 查 rcontact.type / verifyFlag
-                  · 明确不是好友 → WeChatSender.sendText(talker, NOT_FRIEND_REPLY) 后直接结束（不调 AI）
-                  · 是好友 / 无法判断 → 继续
               · 时间识别：TimeRangeParser.parse(去掉 @ 后的正文)
                   · 命中 → 用识别出的 [startMs, endMs]；没写 → 默认今天 00:00 ~ 23:59
               ├─ WeChatSender.sendText：先回一条「@提问人 收到，正在总结…，请稍等 1~2 分钟」
@@ -161,7 +173,19 @@ echo "sdk.dir=/path/to/android-sdk" > local.properties
 （消息里带时间段时把「今天的聊天记录」换成「你指定的时间段」）。
 
 非好友回复文案（`MentionWatcher.NOT_FRIEND_REPLY`）：
-`你目前不是该账号的好友，暂不支持 @艾特总结 功能，请先添加好友后再试。`
+`你目前不是该账号的好友，且不在白名单内，暂不支持 @艾特总结 功能，请先添加好友或让管理员把你加入白名单后再试。`
+
+白名单命令（`Whitelist.parseCommand` + `MentionWatcher.handleWhitelistCommand`）：
+
+- 只有**好友（管理员）**可以改白名单；非好友发这类命令只会收到「只有本账号的好友（管理员）可以设置白名单」；
+- 格式：在群里 @本账号 并写「将@某人 设置为白名单」（也支持 `设为` / `加入` / `添加` / `列为` 等动词），
+  或「将@某人 移出白名单」（也支持 `移除` / `删除` / `取消` / `去掉`）；一次可以点名多个人；
+- 被点名的人优先用 `msgSource` 的 `atuserlist`（微信「@」选人时写入的 wxid 列表，
+  去掉本账号和发送者后只剩一个即命中）；否则按 `rcontact` 的 `conRemark` → `nickname` → `alias` → `username`
+  精确匹配，某个字段唯一命中才算解析成功；还查不到时再从 `chatroom` 表的 RoomData（protobuf 里的
+  成员 wxID / displayName 群昵称）按群昵称反查 wxid；直接写 `wxid_xxx` 也可以；
+- 命令消息不占用同群冷却、不触发总结流程；白名单成员只要 @ 本账号并带关键词就能正常总结；
+- 白名单可在「长按表情 → 自动总结设置」或微信「设置」页最下方查看 / 清空。
 
 好友判定规则：`rcontact.type` 带好友标志位（`type & 1`）且未带删除标志位（`type & 8 == 0`）、
 `verifyFlag == 0`、username 不以 `gh_` 开头 → 好友；库里查不到该联系人 → 非好友；
