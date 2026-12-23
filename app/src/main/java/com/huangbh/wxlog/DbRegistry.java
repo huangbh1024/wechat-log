@@ -24,8 +24,6 @@ final class DbRegistry {
         synchronized (LOCK) {
             DBS.put(key, db);
         }
-        // 首次拿到 DB 时尝试注册查询广播接收器（应用上下文此时一般已就绪）
-        ReceiverRegistrar.ensureRegistered();
     }
 
     static List<Map.Entry<String, Object>> snapshot() {

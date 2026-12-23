@@ -1,0 +1,7 @@
+{
+  "name": "group-daily",
+  "private": true,
+  "scripts": {"render": "node render.cjs"},
+  "engines": {"node": ">=20"},
+  "dependencies": {"playwright-core": "1.66.1"}
+}

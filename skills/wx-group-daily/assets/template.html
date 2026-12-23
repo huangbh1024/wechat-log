@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=1080">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:">
+<title>群聊日报</title>
+<style>
+*{box-sizing:border-box;margin:0}
+:root{--ink:#211f1b;--red:#cb4218;--sub:#645c51;--line:#b8ae9d;--paper:#fffaf0}
+body{width:1080px;background:var(--paper);color:var(--ink);font:400 44px/1.63 "PingFang SC",sans-serif;padding:48px 64px 56px;text-wrap:pretty;line-break:strict}
+header,.bar,.end{display:flex;align-items:center;justify-content:space-between;font-weight:600}
+header{font-size:36px;border-bottom:6px solid;padding-bottom:16px}
+header span{font:700 32px Arial;letter-spacing:1px}
+header b{background:var(--red);color:white;font:700 26px Arial;padding:6px 11px;margin-left:10px}
+h1,h2,h3,blockquote,.lead,.last{font-family:"Songti SC",serif;font-weight:900}
+h1{font-size:174px;line-height:1.22;letter-spacing:-8px}
+.title{display:flex;align-items:center;justify-content:space-between;border-bottom:2px solid var(--ink);padding:2px 0 10px}
+.mark{width:164px;height:164px;background:var(--red);color:white;display:grid;place-content:center;text-align:center;border-radius:50%;transform:rotate(-10deg);font:600 37px/1.12 "PingFang SC";letter-spacing:3px}
+.mark b{font:italic 700 52px/1.1 Georgia;letter-spacing:-2px}
+.cover,.pair{display:flex;align-items:center;justify-content:space-between;gap:28px}
+.cover{margin:38px -12px 35px 0}
+.lead{font-size:60px;letter-spacing:-2px;line-height:1.46}
+em{font-style:normal;color:var(--red)}
+.art{flex:none;width:var(--w,390px);aspect-ratio:1;background-repeat:no-repeat;background-size:200% 200%;mix-blend-mode:multiply;filter:contrast(1.05)}
+.cover .art{--w:458px}.b{background-position:100% 0}.c{background-position:0 100%}.d{background-position:100% 100%}
+.bar{font-size:35px;letter-spacing:4px;border-top:5px solid;padding-top:15px;margin-bottom:18px}
+.bar span,footer span{font:700 24px Arial;letter-spacing:3px;color:var(--red)}
+p+p{margin-top:20px}
+section{padding:54px 0;border-bottom:2px solid var(--line)}
+section:first-of-type{padding-top:16px}
+h2{font-size:64px;line-height:1.3;letter-spacing:-1.6px;margin-bottom:25px;display:flex;align-items:center;gap:20px}
+h2 i{font:italic bold 66px/1 Georgia;color:var(--red);letter-spacing:-3px}
+.pair{margin:18px 0 24px}
+.pair p{flex:1}
+blockquote{color:#ac3615;font-size:50px;line-height:1.4;margin-top:28px;letter-spacing:-1px}
+cite{display:inline-block;font:600 36px/1 "PingFang SC";color:var(--ink);margin-right:12px}
+.prices{display:flex;justify-content:space-around;text-align:center;padding:23px 0 30px;margin:27px 0;background:#f7edd8}
+.prices div{flex:1;font-size:36px;font-weight:500}
+.prices div+div{border-left:2px solid #cdbfa9}
+.prices b{display:block;font:700 78px/1 Georgia;letter-spacing:-2px}
+.prices b:before{content:'¥';font:600 42px Arial;margin-right:7px}
+.feature{background:#f8e9d2;margin:-2px -64px 0;padding:52px 64px;border:0}
+.feature blockquote{background:var(--paper);border:3px solid var(--ink);border-radius:48px;padding:26px 35px;position:relative;box-shadow:8px 9px var(--ink);margin:36px 7px 10px 0;color:var(--ink)}
+.feature blockquote:before{content:'';position:absolute;top:-18px;left:84px;width:28px;height:28px;transform:rotate(45deg);background:var(--paper);border-top:3px solid;border-left:3px solid}
+.feature cite{color:var(--red)}
+ul{list-style:none;padding:0}
+li{padding-left:52px;position:relative;overflow-wrap:anywhere}
+li:before{content:'✳';font:42px Arial;position:absolute;left:0;top:10px;color:var(--red)}
+li+li{margin-top:18px}
+li b{margin-right:12px}
+.last{font-size:55px;line-height:1.45;margin:35px 0 50px;text-align:center}
+.last strong{background:linear-gradient(transparent 66%,#ffcc7f 66%)}
+footer{background:#25231f;color:var(--paper);margin:0 -64px -56px;padding:46px 64px 50px;text-align:center}
+footer h3{font-size:49px;line-height:1.48;letter-spacing:-1px}
+footer div{font-size:32px;letter-spacing:6px;color:#ffad65;margin-bottom:18px;font-weight:600}
+
+body{margin:auto;overflow-wrap:anywhere}
+header>span,.mark,h2 i{flex:none}
+header>span{white-space:nowrap}
+.lead,.pair p,.prices div{min-width:0}
+.art.single{background-size:contain;background-position:center}
+section:last-of-type,section:has(+ .feature){border:0}
+</style>
+</head>
+<body>
+<script id="issue" type="application/json">
+{
+  "group": "周五放映室",
+  "date": "2026-12-18",
+  "headline": "电影还没选好，",
+  "accent": "爆米花先空了。",
+  "intro": ["小麦提议周五看场电影，群里最先定下来的却是零食。"],
+  "topics": [
+    {
+      "title": "投票还没结束",
+      "feature": true,
+      "blocks": [
+        "两部片子打成平手。小麦提议各放五分钟，看看哪部更吸引人。",
+        {"by": "阿橘", "quote": "等你们放完预告，我这桶就见底了。"}
+      ]
+    },
+    {
+      "title": "下次怎么选",
+      "blocks": [
+        {"list": [{"name":"小麦","text":"周四先投票。"},{"name":"阿橘","text":"开场再买爆米花。"}]}
+      ]
+    }
+  ],
+  "summary": ["下周放映前一天选片，周五到场直接开播。"],
+  "closing": "这次先抢到主角的，",
+  "highlight": "是那桶爆米花。",
+  "motto": "今晚最短的片子，\n是零食的保质期。"
+}
+</script>
+<script>
+'use strict';
+// 所有聊天文本均按纯文本处理，仅解析加粗、短语不拆行和换行。
+const data = JSON.parse(document.getElementById('issue').textContent);
+const images = new Map();
+const two = n => String(n).padStart(2,'0');
+function esc(s) {
+  return String(s).replaceAll('&','&amp;').replaceAll('<','&lt;')
+                  .replaceAll('>','&gt;').replaceAll('"','&quot;');
+}
+function rich(s) {
+  if (typeof s !== 'string') throw Error('段落内容必须为字符串');
+  return esc(s).replace(/\*\*(.+?)\*\*/g,'<b>$1</b>')
+    .replace(/\[\[(.+?)\]\]/g,'<nobr>$1</nobr>').replaceAll('\n','<br>');
+}
+function paragraph(s) { return '<p>'+rich(s)+'</p>'; }
+function art(ref) {
+  if (!ref) return '';
+  const tile = Number.isInteger(ref);
+  const file = tile ? data.sheet : ref;
+  if (tile && (ref < 1 || ref > 4)) throw Error('四格插图编号应为 1 至 4');
+  if (typeof file !== 'string' || !file) throw Error('找不到插图，请检查 sheet 或 art');
+  if (!images.has(file)) images.set(file,images.size);
+  const style = tile ? 'abcd'[ref-1] : 'single';
+  return '<div class="art '+style+'" data-image="'+images.get(file)+'"></div>';
+}
+function block(b) {
+  if (typeof b === 'string') return paragraph(b);
+  if (b.quote) return '<blockquote>'+(b.by?'<cite>'+esc(b.by)+'</cite>':'')+'「'+rich(b.quote)+'」</blockquote>';
+  if (b.list) return '<ul>'+b.list.map(item=>'<li><b>'+esc(item.name)+'</b>'+rich(item.text)+'</li>').join('')+'</ul>';
+  if (b.prices) return '<div class="prices">'+b.prices.map(item=>
+     '<div'+(item.highlight?' style="color:var(--red)"':'')+'>'+esc(item.label)+'<b>'+esc(item.value)+'</b></div>').join('')+'</div>';
+  if (b.text) {
+    const text = paragraph(b.text);
+    if (!b.art) return text;
+    const pic = art(b.art);
+    return '<div class="pair">'+(b.side==='left'?pic+text:text+pic)+'</div>';
+  }
+  throw Error('无法识别内容块 '+JSON.stringify(b).slice(0,60));
+}
+function topic(item,index) {
+  if (!item.title || !item.blocks?.length) throw Error('第 '+(index+1)+' 篇缺少标题或内容');
+  return '<section'+(item.feature?' class="feature"':'')+'><h2><i>'+two(index+1)+'</i>'+
+    esc(item.title)+'</h2>'+item.blocks.map(block).join('')+'</section>';
+}
+function draw(d) {
+  const date = new Date(d.date+'T00:00:00Z');
+  if (!Number.isFinite(+date) || date.toISOString().slice(0,10)!==d.date)
+    throw Error('请输入有效日期 YYYY-MM-DD');
+  if (!d.group || !d.topics?.length || !d.intro?.length || !d.summary?.length)
+    throw Error('请填写 group、intro、topics 和 summary');
+  const day = date.getUTCDay();
+  const en = ['SUN','MON','TUE','WED','THU','FRI','SAT'][day];
+  const cn = '星期'+'日一二三四五六'[day];
+  document.title = d.group+' 群聊日报 '+d.date;
+  const parts = [
+    '<header>'+esc(d.group)+'<span>'+d.date.replaceAll('-','.')+' <b>'+en+'</b></span></header>',
+    '<div class="title"><h1>群聊日报</h1><div class="mark">'+cn+'<b>'+d.date.slice(5).replace('-','/')+'</b></div></div>',
+    '<div class="cover"><div class="lead">'+rich(d.headline)+(d.accent?'<br><em>'+rich(d.accent)+'</em>':'')+'</div>'+art(d.cover)+'</div>',
+    '<div class="bar">今日速览<span>THE DAILY</span></div>',
+    ...d.intro.map(paragraph),
+    '<div class="bar" style="margin-top:48px">今日热点<span>01'+(d.topics.length>1?' — '+two(d.topics.length):'')+'</span></div>',
+    ...d.topics.map(topic),
+    '<div class="bar">今日总结<span>AFTER HOURS</span></div>',
+    ...d.summary.map(paragraph),
+    '<div class="last">'+rich(d.closing)+'<br><strong>'+rich(d.highlight)+'</strong></div>',
+    '<footer><div>✳　今日群聊精神　✳</div><h3>'+rich(d.motto)+'</h3></footer>'
+  ];
+  document.body.insertAdjacentHTML('beforeend',parts.join('\n'));
+}
+async function init() {
+  draw(data);
+  await Promise.all([...images].map(async ([file,i])=>{
+    const img = new Image();
+    img.src = file;
+    try { await img.decode(); } catch { throw Error('无法读取漫画 '+file.slice(0,80)); }
+    for(const el of document.querySelectorAll('[data-image="'+i+'"]'))
+      el.style.backgroundImage = 'url("'+img.src.replaceAll('"','%22')+'")';
+  }));
+  await document.fonts.ready;
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+}
+window.ready = init().catch(error=>{
+  document.body.textContent = '日报生成失败。'+error.message;
+  throw error;
+});
+</script>
+</body>
+</html>

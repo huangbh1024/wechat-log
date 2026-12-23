@@ -1,9 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-
+    <!-- 模块本体是一个壳 App：所有功能都注入在微信进程内运行 -->
     <application
         android:allowBackup="false"
         android:label="@string/app_name"
@@ -16,7 +14,7 @@
             android:value="true" />
         <meta-data
             android:name="xposeddescription"
-            android:value="只读查询微信本地聊天记录（骨架）" />
+            android:value="微信内 AI 群聊日报（长按表情触发 / 群聊 @我 + 关键词自动总结并发送图片）" />
         <meta-data
             android:name="xposedminversion"
             android:value="82" />
@@ -25,65 +23,13 @@
             android:resource="@array/xposed_scope" />
 
         <activity
-            android:name=".ui.MainActivity"
+            android:name=".InfoActivity"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-
-        <!-- 接收微信进程内「群聊 @我」事件，按配置自动发起总结 -->
-        <receiver
-            android:name=".ui.MentionReceiver"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="com.huangbh.wxlog.ACTION_MENTION" />
-            </intent-filter>
-        </receiver>
-
-        <!-- 接收微信进程内模块上报的「消息被撤回」留痕事件 -->
-        <receiver
-            android:name=".ui.RevokedReceiver"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="com.huangbh.wxlog.ACTION_REVOKED" />
-            </intent-filter>
-        </receiver>
-
-        <!-- 自动流程：查询结果落盘后继续做 AI 总结、生成图片、发通知 -->
-        <receiver
-            android:name=".ui.AutoFlowReceiver"
-            android:exported="false">
-            <intent-filter>
-                <action android:name="com.huangbh.wxlog.ACTION_RESULT_SAVED" />
-            </intent-filter>
-        </receiver>
-
-        <!-- 点击通知后，携带图片 URI 拉起微信分享界面（用户手动选择目标群） -->
-        <activity
-            android:name=".ui.ShareActivity"
-            android:exported="false"
-            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
-
-        <provider
-            android:name="androidx.core.content.FileProvider"
-            android:authorities="com.huangbh.wxlog.files"
-            android:exported="false"
-            android:grantUriPermissions="true">
-            <meta-data
-                android:name="android.support.FILE_PROVIDER_PATHS"
-                android:resource="@xml/file_paths" />
-        </provider>
-
-        <!-- 接收微信进程内模块分片回传的查询结果 -->
-        <receiver
-            android:name=".ui.ResultReceiver"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="com.huangbh.wxlog.ACTION_RESULT" />
-            </intent-filter>
-        </receiver>
 
     </application>
 

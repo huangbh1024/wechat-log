@@ -1,0 +1,4 @@
+interface:
+  display_name: "微信群聊日报"
+  short_description: "按群名和日期提炼微信聊天，用漫画杂志模板生成单张日报长图"
+  default_prompt: "用 $wx-group-daily 生成「切图仔永不为奴！」昨天的群聊日报，导出一张高清长图。"

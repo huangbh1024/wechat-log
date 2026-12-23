@@ -6,3 +6,6 @@ local.properties
 .idea/
 .DS_Store
 captures/
+.tmp-skill/
+wxlog-*.apk
+wxlog-*.apk.idsig
