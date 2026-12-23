@@ -1,33 +1,37 @@
 package com.huangbh.wxlog;
 
-import android.app.AndroidAppHelper;
 import android.content.ContentValues;
 import android.content.Context;
-import android.content.Intent;
 
 import java.util.ArrayList;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-import de.robv.android.xposed.XposedBridge;
-
 /**
- * 运行在微信进程内：观察新写入 message 表的群聊文本消息，
- * 仅当消息「@了我」（按本人 wxid / 昵称 / 备注 / alias 匹配，或 msgSource 含本人 wxid）
- * 时，把一条轻量事件广播给模块 APP。
+ * 运行在微信进程内：观察新写入 message 表的群聊文本消息，命中「有人 @我 + 包含关键词」
+ * 时直接触发自动总结，并把生成的日报图片用微信自己的 SendImgProxyUI 发回该群。
+ *
+ * 触发前还会：① 校验发送者是否为本账号好友（不是好友就回一条文本说明，不总结）；
+ * ② 从消息正文里识别时间（今天/昨天/12月20日下午2点到4点/最近两小时…），只总结该时间段；
+ * ③ 把触发消息本身和自己发过的总结图片从聊天记录里过滤掉（SummaryTask 里做）。
  *
  * 稳定性约束：
- * - 在 insert after hook 里只做字段拷贝 + 提交任务，不做数据库查询、不发广播；
- * - 所有匹配与查库都在单线程后台执行；
- * - 只读，不修改消息内容，不阻止/延迟消息落库；
+ * - 在 insert after hook 里只做字段拷贝 + 提交任务，不做数据库查询、不发任何请求；
+ * - 所有匹配、查库、AI 调用都在后台单线程执行；
+ * - 只读数据库，不修改消息内容，不阻止/延迟消息落库；
  * - 非群聊、非文本、自己发的、内容不含 '@' 的消息直接丢弃。
  */
 final class MentionWatcher {
     private MentionWatcher() {}
+
+    /** 非本账号好友的 @ 只回这段文字，不触发 AI 总结 */
+    static final String NOT_FRIEND_REPLY =
+            "你目前不是该账号的好友，暂不支持 @艾特总结 功能，请先添加好友后再试。";
 
     private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "wxlog-mention");
@@ -35,13 +39,18 @@ final class MentionWatcher {
         return t;
     });
 
+    /** 已处理过的插入（同名消息可能被 old / compat 两个 hook 各派发一次） */
     private static final Object RECENT_LOCK = new Object();
-    private static final LinkedHashMap<String, Boolean> RECENT = new LinkedHashMap<String, Boolean>(64, 0.75f, false) {
-        @Override
-        protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
-            return size() > 300;
-        }
-    };
+    private static final LinkedHashMap<String, Boolean> RECENT =
+            new LinkedHashMap<String, Boolean>(64, 0.75f, false) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+                    return size() > 300;
+                }
+            };
+
+    /** 每个群最近一次自动触发的时间，用于冷却 */
+    private static final ConcurrentHashMap<String, Long> LAST_FIRED = new ConcurrentHashMap<>();
 
     private static final Object ID_LOCK = new Object();
     private static final long ID_TTL_MS = 5 * 60 * 1000L;
@@ -73,17 +82,17 @@ final class MentionWatcher {
             final String msgSource = v.getAsString("msgSource");
             Long msgIdBox = v.getAsLong("msgId");
             Long createTimeBox = v.getAsLong("createTime");
-            final long msgId = msgIdBox == null ? 0L : msgIdBox;
-            final long createTime = createTimeBox == null ? 0L : createTimeBox;
 
             EXECUTOR.execute(new Runnable() {
                 @Override
                 public void run() {
-                    process(talker, content, msgSource, msgId, createTime);
+                    process(talker, content, msgSource,
+                            msgIdBox == null ? 0L : msgIdBox,
+                            createTimeBox == null ? 0L : createTimeBox);
                 }
             });
         } catch (Throwable t) {
-            log("onMessageRow error: " + t);
+            ChatHook.log("mention watcher row error: " + t);
         }
     }
 
@@ -109,69 +118,123 @@ final class MentionWatcher {
                 return;
             }
 
-            if (!loadIdentitiesIfNeeded()) {
-                return;
-            }
-            String wxid;
-            List<String> names;
-            synchronized (ID_LOCK) {
-                wxid = selfWxid;
-                names = new ArrayList<>(selfNames);
-            }
-
-            boolean matched = false;
-            for (String name : names) {
-                if (name != null && !name.isEmpty() && body.contains("@" + name)) {
-                    matched = true;
-                    break;
-                }
-            }
-            if (!matched && wxid != null && !wxid.isEmpty()
-                    && msgSource != null && msgSource.contains(wxid)) {
-                matched = true;
-            }
-            if (!matched) {
-                return;
-            }
-
-            Object db = findMessageDb();
-            String talkerName = lookupName(db, talker);
-            long ts = normalizeSeconds(createTime);
-
-            Context ctx = ReceiverRegistrar.getAppContext();
-            if (ctx == null) {
-                try {
-                    ctx = AndroidAppHelper.currentApplication();
-                } catch (Throwable ignored) {
-                }
-            }
+            Context ctx = ChatHook.appContext();
             if (ctx == null) {
                 return;
             }
-            Intent i = new Intent(Config.ACTION_MENTION);
-            i.setPackage(Config.MODULE_PACKAGE);
-            i.putExtra("token", Config.TOKEN);
-            i.putExtra("talker", talker);
-            i.putExtra("talkerName", talkerName);
-            i.putExtra("sender", sender);
-            i.putExtra("content", body);
-            i.putExtra("eventTs", ts);
-            i.putExtra("msgId", msgId);
-            ctx.sendBroadcast(i);
+
+            boolean atMe = isAtMe(body, msgSource);
+            AutoSettings cfg = AutoSettings.load(ctx);
+            boolean keywordHit = containsIgnoreCase(body, cfg.keyword);
+            ChatHook.log("mention check: talker=" + talker + " atMe=" + atMe
+                    + " keywordHit=" + keywordHit + " enabled=" + cfg.enabled);
+            if (!atMe || !keywordHit || !cfg.enabled) {
+                return;
+            }
+
+            long now = System.currentTimeMillis();
+            Long last = LAST_FIRED.get(talker);
+            if (last != null && now - last < cfg.cooldownMin * 60_000L) {
+                ChatHook.log("mention skipped (cooldown): talker=" + talker);
+                return;
+            }
+            LAST_FIRED.put(talker, now);
+
+            // 发送者不是本账号好友 → 直接回文本说明，不调用 AI
+            if (!sender.isEmpty()) {
+                Boolean friend = QueryEngine.isFriend(sender);
+                ChatHook.log("mention friend check: sender=" + sender + " friend=" + friend);
+                if (Boolean.FALSE.equals(friend)) {
+                    ChatHook.log("mention rejected (not friend): talker=" + talker
+                            + " sender=" + sender);
+                    WeChatSender.sendText(talker, NOT_FRIEND_REPLY);
+                    return;
+                }
+            }
+
+            // 识别消息里指定的时间段；没写就用默认的「今天」
+            long startMs;
+            long endMs;
+            TimeRangeParser.Range range = TimeRangeParser.parse(stripMentions(body), now);
+            if (range != null) {
+                startMs = range.startMs;
+                endMs = range.endMs;
+                ChatHook.log("mention time range: " + range.label);
+            } else {
+                long[] today = SummaryTask.todayRange();
+                startMs = today[0];
+                endMs = today[1];
+                ChatHook.log("mention time range: default today");
+            }
+
+            ChatHook.log("mention triggered: talker=" + talker + " sender=" + sender
+                    + " msgId=" + msgId);
+            String askerName = sender.isEmpty() ? "" : QueryEngine.displayName(sender);
+            if (askerName == null || askerName.isEmpty()) {
+                askerName = sender;
+            }
+            WeChatSender.sendText(talker, ackText(askerName, range != null));
+            ChatHook.log("mention ack text: talker=" + talker);
+            AutoSummary.run(ctx, talker, startMs, endMs, msgId, askerName);
         } catch (Throwable t) {
-            log("process error: " + t);
+            ChatHook.log("mention process error: " + t);
         }
     }
 
-    private static long normalizeSeconds(long t) {
-        if (t <= 0) {
-            return System.currentTimeMillis() / 1000L;
+    /** 收到 @ 后先回一条文本告知开始总结（发完这条才开始取数、调 AI） */
+    private static String ackText(String askerName, boolean hasRange) {
+        String at = (askerName == null || askerName.isEmpty())
+                ? "" : "@" + askerName + "\u2005";
+        String what = hasRange ? "你指定的时间段" : "今天的聊天记录";
+        return at + "收到，正在总结" + what + "，请稍等 1~2 分钟，完成后直接把日报发到群里。";
+    }
+
+    /** 去掉正文里的 @本人昵称 / @所有人，避免昵称里的数字干扰时间识别 */
+    private static String stripMentions(String body) {
+        if (body == null) {
+            return "";
         }
-        // 兼容毫秒级时间戳
-        if (t > 100_000_000_000L) {
-            return t / 1000L;
+        String s = body;
+        List<String> names;
+        synchronized (ID_LOCK) {
+            names = new ArrayList<>(selfNames);
         }
-        return t;
+        for (String name : names) {
+            if (name != null && !name.isEmpty()) {
+                s = s.replace("@" + name, " ");
+            }
+        }
+        return s.replace("@所有人", " ");
+    }
+
+    /** 消息是否 @ 了本账号：正文里出现 @本人昵称/备注/alias/wxid，或 msgSource 里带本人 wxid */
+    private static boolean isAtMe(String body, String msgSource) {
+        if (!loadIdentitiesIfNeeded()) {
+            return false;
+        }
+        String wxid;
+        List<String> names;
+        synchronized (ID_LOCK) {
+            wxid = selfWxid;
+            names = new ArrayList<>(selfNames);
+        }
+        for (String name : names) {
+            if (name != null && !name.isEmpty() && body.contains("@" + name)) {
+                return true;
+            }
+        }
+        return wxid != null && !wxid.isEmpty() && msgSource != null && msgSource.contains(wxid);
+    }
+
+    static boolean containsIgnoreCase(String text, String keyword) {
+        if (text == null || keyword == null) {
+            return false;
+        }
+        String k = keyword.trim();
+        if (k.isEmpty()) {
+            return false;
+        }
+        return text.toLowerCase(Locale.ROOT).contains(k.toLowerCase(Locale.ROOT));
     }
 
     private static boolean loadIdentitiesIfNeeded() {
@@ -181,7 +244,7 @@ final class MentionWatcher {
                 return true;
             }
         }
-        Object db = findMessageDb();
+        Object db = QueryEngine.messageDb();
         if (db == null) {
             return false;
         }
@@ -221,58 +284,14 @@ final class MentionWatcher {
             selfNames = names;
             idLoadedAt = System.currentTimeMillis();
         }
+        ChatHook.log("mention identity loaded: wxidPresent=" + !wxid.isEmpty()
+                + " names=" + names);
         return !names.isEmpty();
     }
 
     private static void addName(List<String> names, String name) {
         if (name != null && !name.isEmpty() && !names.contains(name)) {
             names.add(name);
-        }
-    }
-
-    private static Object findMessageDb() {
-        Object fallback = null;
-        for (Map.Entry<String, Object> e : DbRegistry.snapshot()) {
-            String p = e.getKey().toLowerCase(java.util.Locale.ROOT);
-            if (p.contains("enmicromsg") || p.contains("/message/") || p.contains("message_")) {
-                return e.getValue();
-            }
-            if (fallback == null && (p.contains("com.tencent.mm") || p.contains("/micromsg/"))) {
-                fallback = e.getValue();
-            }
-        }
-        return fallback;
-    }
-
-    private static String lookupName(Object db, String username) {
-        if (db == null || username == null || username.isEmpty()) {
-            return "";
-        }
-        try (RefCursor c = RefCursor.query(db,
-                "SELECT * FROM rcontact WHERE username = ? LIMIT 1", new String[]{username})) {
-            if (c.moveToNext()) {
-                String remark = c.getString("conRemark");
-                String nick = c.getString("nickname");
-                String alias = c.getString("alias");
-                if (remark != null && !remark.isEmpty()) {
-                    return remark;
-                }
-                if (nick != null && !nick.isEmpty()) {
-                    return nick;
-                }
-                if (alias != null && !alias.isEmpty()) {
-                    return alias;
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        return username;
-    }
-
-    private static void log(String msg) {
-        try {
-            XposedBridge.log(Config.TAG + ": " + msg);
-        } catch (Throwable ignored) {
         }
     }
 }

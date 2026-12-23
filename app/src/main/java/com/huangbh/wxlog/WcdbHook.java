@@ -57,6 +57,7 @@ final class WcdbHook {
     private static final AtomicInteger launcherCreateFired = new AtomicInteger();
     private static final AtomicInteger handleCallFired = new AtomicInteger();
     private static final AtomicInteger ormCallFired = new AtomicInteger();
+    private static final AtomicInteger messageInsertSeen = new AtomicInteger();
 
     private static final Set<Object> SEEN_DBS =
             Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>());
@@ -133,8 +134,7 @@ final class WcdbHook {
                 }
             }
 
-            // 只观察 message 表插入，用于发现群聊中「@我 + 关键词」的消息。
-            // after hook 内只做轻量拷贝并交给后台线程，不阻塞插入、不修改 ContentValues。
+            // 观察 message 表插入：发现群聊里「@我 + 关键词」的消息（只读字段拷贝，不阻塞插入）
             final XC_MethodHook insertCallback = new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
@@ -239,7 +239,7 @@ final class WcdbHook {
             } catch (Throwable t) {
                 safeWarn("hook compat SQLiteDatabase.wrap failed: " + t);
             }
-            // 新 API 的写入最终走 compat.SQLiteDatabase.insertWithOnConflict，保持 @我/撤回留痕可用
+            // 新 API 的写入最终走 compat.SQLiteDatabase.insertWithOnConflict，在这里观察 message 表插入
             try {
                 java.util.Set<XC_MethodHook.Unhook> set = XposedBridge.hookAllMethods(
                         compatClass, "insertWithOnConflict", new XC_MethodHook() {
@@ -449,18 +449,17 @@ final class WcdbHook {
                 return;
             }
             android.content.ContentValues cv = (android.content.ContentValues) args[2];
-            try {
-                MentionWatcher.onMessageRow(cv);
-            } catch (Throwable t) {
-                XposedEntry.safeLog("mention watcher error: " + t);
+            int n = messageInsertSeen.incrementAndGet();
+            if (n <= 5) {
+                XposedEntry.safeLog("message insert observed #" + n
+                        + ": talker=" + cv.getAsString("talker")
+                        + " type=" + cv.get("type")
+                        + " isSend=" + cv.get("isSend"));
             }
-            try {
-                RevokeWatcher.onMessageRow(cv);
-            } catch (Throwable t) {
-                XposedEntry.safeLog("revoke watcher error: " + t);
-            }
+            SummaryImageStore.onMessageRow(cv);
+            MentionWatcher.onMessageRow(cv);
         } catch (Throwable t) {
-            XposedEntry.safeLog("insert hook error: " + t);
+            XposedEntry.safeLog("mention watcher error: " + t);
         }
     }
 

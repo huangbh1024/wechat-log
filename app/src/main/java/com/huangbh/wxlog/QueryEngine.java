@@ -49,6 +49,133 @@ final class QueryEngine {
         return o.toString();
     }
 
+    /** 当前消息库连接（供 MentionWatcher 查本人身份用），找不到返回 null */
+    static Object messageDb() {
+        try {
+            FindResult fr = findMessageDb();
+            return fr.ctx == null ? null : fr.ctx.db;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * 按 username 查联系人备注名 / 昵称（聊天界面 Intent 里拿到的 talker）。
+     * 查不到返回 null，由调用方兜底显示 username。
+     */
+    static String displayName(String username) {
+        try {
+            if (username == null || username.isEmpty()) {
+                return null;
+            }
+            FindResult fr = findMessageDb();
+            if (fr.ctx == null) {
+                return null;
+            }
+            Object db = fr.ctx.db;
+            List<String> tables = listTables(db);
+            String rcontact = findTable(tables, "rcontact");
+            if (rcontact == null) {
+                return null;
+            }
+            Set<String> rawCols = columns(db, rcontact);
+            Map<String, String> cm = new HashMap<>();
+            for (String k : new String[]{"username", "alias", "conRemark", "nickname"}) {
+                for (String c : rawCols) {
+                    if (c.equalsIgnoreCase(k)) {
+                        cm.put(k, c);
+                        break;
+                    }
+                }
+            }
+            if (!cm.containsKey("username")) {
+                return null;
+            }
+            List<String> sel = new ArrayList<>();
+            for (String k : new String[]{"username", "alias", "conRemark", "nickname"}) {
+                if (cm.containsKey(k)) {
+                    sel.add(q(cm.get(k)));
+                }
+            }
+            List<JSONObject> rows = selectContacts(db, rcontact, join(sel, ", "), cm,
+                    q(cm.get("username")) + " = ?", new String[]{username}, 1);
+            if (rows.isEmpty()) {
+                return null;
+            }
+            JSONObject row = rows.get(0);
+            String name = firstNonEmpty(row.optString("conRemark", ""),
+                    row.optString("nickname", ""), row.optString("alias", ""));
+            return name.isEmpty() ? null : name;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * 判断 username 是否为本账号好友：查 rcontact 的 type 标志位。
+     * rcontact.type 低位的常见取值（微信长期沿用）：1/3/7 及带 256/2048/8192/65536 等
+     * 附加位的仍算好友；4 是同群非好友；8~11 是已删除或被删除；33 是公众号。
+     * 这里只认「有好友标志位、且没有删除标志位、不是公众号」，其余一律当作非好友。
+     *
+     * 返回 null 表示当前无法判断（没拿到数据库 / rcontact / type 字段），调用方自行决定。
+     */
+    static Boolean isFriend(String username) {
+        if (username == null || username.isEmpty()) {
+            return null;
+        }
+        try {
+            FindResult fr = findMessageDb();
+            if (fr.ctx == null) {
+                return null;
+            }
+            Object db = fr.ctx.db;
+            List<String> tables = listTables(db);
+            String rcontact = findTable(tables, "rcontact");
+            if (rcontact == null) {
+                return null;
+            }
+            Set<String> rawCols = columns(db, rcontact);
+            String uCol = null;
+            String tCol = null;
+            String vCol = null;
+            for (String c : rawCols) {
+                if (c.equalsIgnoreCase("username")) {
+                    uCol = c;
+                } else if (c.equalsIgnoreCase("type")) {
+                    tCol = c;
+                } else if (c.equalsIgnoreCase("verifyFlag")) {
+                    vCol = c;
+                }
+            }
+            if (uCol == null) {
+                return null;
+            }
+            String sql = "SELECT " + (tCol == null ? "0" : q(tCol)) + " AS ct"
+                    + (vCol == null ? "" : ", " + q(vCol) + " AS vf")
+                    + " FROM " + q(rcontact) + " WHERE " + q(uCol) + " = ? LIMIT 1";
+            try (RefCursor c = RefCursor.query(db, sql, new String[]{username})) {
+                if (!c.moveToNext()) {
+                    return Boolean.FALSE;
+                }
+                if (tCol == null) {
+                    return null;
+                }
+                long type = c.getLong("ct");
+                long verifyFlag = vCol == null ? 0L : c.getLong("vf");
+                boolean friend = (type & 1L) != 0L
+                        && (type & 8L) == 0L
+                        && verifyFlag == 0L
+                        && !username.startsWith("gh_");
+                ChatHook.log("friend check raw: type=" + type + " verifyFlag=" + verifyFlag
+                        + " friend=" + friend);
+                return friend;
+            }
+        } catch (Throwable t) {
+            ChatHook.log("friend check failed: " + t);
+            return null;
+        }
+    }
+
     private static JSONObject doExecute(JSONObject req) throws Exception {
         String target = req.optString("target", "").trim();
         String directTalker = req.optString("talker", "").trim();
